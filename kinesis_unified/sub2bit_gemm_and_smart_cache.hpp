@@ -21,6 +21,7 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #if defined(__AVX2__) && (defined(_MSC_VER) || defined(__FMA__))
@@ -808,6 +809,220 @@ inline TmacRunStats execute_tmac_lut_w1_gemm(
             }
         }
     }
+    return stats;
+}
+
+/**
+ * @brief Multi-threaded Binary W1 T-MAC LUT GEMM (shards N-panels across hardware threads).
+ *        Precomputes int16 LUT splits for every finite group of row m and dispatches disjoint
+ *        panel blocks across worker threads with zero locking and zero Windows SEH aligned stack spills.
+ */
+inline TmacRunStats execute_tmac_lut_w1_gemm_mt(
+    const TensorView<const float>& A,
+    const W1TmacLutPanelSet& B,
+    const TensorView<float>& C,
+    size_t num_threads = 0,
+    float energy_sieve_tau = 0.0f
+) {
+    const size_t K = B.K;
+    const size_t N = B.N;
+    check_gemm_shapes(A, C, K, N);
+    const size_t M = static_cast<size_t>(A.size(0));
+    if (num_threads == 0) {
+        num_threads = std::min<size_t>(8, std::max<size_t>(1, std::thread::hardware_concurrency()));
+    }
+    const size_t work_ops = M * K * N;
+    if (num_threads <= 1 || B.num_panels < 32 || work_ops < (32ULL * 1024ULL * 1024ULL)) {
+        return execute_tmac_lut_w1_gemm(A, B, C, energy_sieve_tau, false);
+    }
+    const size_t groups = B.groups_per_col;
+    const size_t chunks_per_group = kGroupSizeG128 / kTmacChunk;
+    const size_t workers = std::min<size_t>(num_threads, std::max<size_t>(1, B.num_panels / 8));
+    TmacRunStats stats;
+    stats.groups_total = M * groups;
+
+    const size_t mg = M * groups;
+    const size_t lut_stride_row = groups * chunks_per_group * 16;
+    std::vector<float> all_g_scale(mg, 0.0f);
+    std::vector<uint8_t> all_g_active(mg, 0);
+    std::vector<uint8_t> all_lo(M * lut_stride_row, 0);
+    std::vector<uint8_t> all_hi(M * lut_stride_row, 0);
+
+    std::vector<float> g_energy(groups, 0.0f);
+    std::vector<uint8_t> g_nonfinite(groups, 0);
+    std::vector<int8_t> aq(K, 0);
+
+    for (size_t m = 0; m < M; ++m) {
+        for (size_t n = 0; n < N; ++n) C(static_cast<int64_t>(m), static_cast<int64_t>(n)) = 0.0f;
+        std::fill(g_energy.begin(), g_energy.end(), 0.0f);
+        std::fill(aq.begin(), aq.end(), static_cast<int8_t>(0));
+        std::fill(g_nonfinite.begin(), g_nonfinite.end(), static_cast<uint8_t>(0));
+
+        float mean_energy = 0.0f;
+        size_t finite_groups = 0;
+        for (size_t g = 0; g < groups; ++g) {
+            float amax = 0.0f, l1 = 0.0f;
+            bool nonfinite = false;
+            for (size_t k = g * kGroupSizeG128; k < (g + 1) * kGroupSizeG128; ++k) {
+                const float v = A(static_cast<int64_t>(m), static_cast<int64_t>(k));
+                nonfinite |= !std::isfinite(v);
+                amax = std::max(amax, std::fabs(v));
+                l1 += std::fabs(v);
+            }
+            if (nonfinite) {
+                g_nonfinite[g] = 1;
+                continue;
+            }
+            g_energy[g] = l1;
+            mean_energy += l1;
+            ++finite_groups;
+            if (amax > 0.0f) {
+                const float sc = amax / 127.0f;
+                all_g_scale[m * groups + g] = sc;
+                for (size_t k = g * kGroupSizeG128; k < (g + 1) * kGroupSizeG128; ++k) {
+                    const float q = std::nearbyint(A(static_cast<int64_t>(m), static_cast<int64_t>(k)) / sc);
+                    aq[k] = static_cast<int8_t>(std::clamp(q, -127.0f, 127.0f));
+                }
+            }
+        }
+        mean_energy = (finite_groups > 0) ? mean_energy / static_cast<float>(finite_groups) : 0.0f;
+        const float thresh = (energy_sieve_tau > 0.0f) ? energy_sieve_tau * mean_energy : -1.0f;
+
+        for (size_t g = 0; g < groups; ++g) {
+            if (g_nonfinite[g]) {
+                for (size_t p = 0; p < B.num_panels; ++p) {
+                    const size_t n_base = p * kNr8;
+                    const size_t n_valid = std::min(kNr8, N - n_base);
+                    const uint16_t* sc = &B.scales_bf16[(p * groups + g) * kNr8];
+                    for (size_t c = 0; c < n_valid; ++c) {
+                        const float s = bf16_bits_to_fp32(sc[c]);
+                        float sum = 0.0f;
+                        for (size_t k = g * kGroupSizeG128; k < (g + 1) * kGroupSizeG128; ++k) {
+                            const uint32_t word = B.nibbles[p * B.chunks() + k / kTmacChunk];
+                            const bool pos = ((word >> (4 * c + (k % kTmacChunk))) & 1U) != 0U;
+                            sum += A(static_cast<int64_t>(m), static_cast<int64_t>(k)) * (pos ? s : -s);
+                        }
+                        C(static_cast<int64_t>(m), static_cast<int64_t>(n_base + c)) += sum;
+                    }
+                }
+                continue;
+            }
+            if (all_g_scale[m * groups + g] == 0.0f || g_energy[g] < thresh) {
+                if (all_g_scale[m * groups + g] != 0.0f) ++stats.groups_skipped;
+                continue;
+            }
+            all_g_active[m * groups + g] = 1;
+            for (size_t q = 0; q < chunks_per_group; ++q) {
+                const int8_t* a4 = &aq[g * kGroupSizeG128 + q * kTmacChunk];
+                uint8_t* lo_dst = &all_lo[m * lut_stride_row + (g * chunks_per_group + q) * 16];
+                uint8_t* hi_dst = &all_hi[m * lut_stride_row + (g * chunks_per_group + q) * 16];
+                for (int idx = 0; idx < 16; ++idx) {
+                    int sum = 0;
+                    for (int j = 0; j < 4; ++j) sum += ((idx >> j) & 1) ? a4[j] : -a4[j];
+                    const int16_t s16 = static_cast<int16_t>(sum);
+                    lo_dst[idx] = static_cast<uint8_t>(static_cast<uint16_t>(s16) & 0xFFU);
+                    hi_dst[idx] = static_cast<uint8_t>(static_cast<uint16_t>(s16) >> 8);
+                }
+            }
+        }
+    }
+
+    // Spawn worker threads ONCE across all rows M and all groups G, sharded over disjoint N-panels
+    auto run_panels_all_rows = [&](size_t p_begin, size_t p_end) {
+        for (size_t m = 0; m < M; ++m) {
+            for (size_t g = 0; g < groups; ++g) {
+                if (!all_g_active[m * groups + g]) continue;
+                const float row_gs = all_g_scale[m * groups + g];
+                const uint8_t* lo_g = &all_lo[m * lut_stride_row + g * chunks_per_group * 16];
+                const uint8_t* hi_g = &all_hi[m * lut_stride_row + g * chunks_per_group * 16];
+                size_t p = p_begin;
+#if defined(KINESIS_UNIFIED_HAS_AVX2)
+                const __m256i mask0f_256 = _mm256_set1_epi8(0x0F);
+                for (; p + 4 <= p_end; p += 4) {
+                    __m256i vacc0 = _mm256_setzero_si256();
+                    __m256i vacc1 = _mm256_setzero_si256();
+                    __m256i vacc2 = _mm256_setzero_si256();
+                    __m256i vacc3 = _mm256_setzero_si256();
+                    const uint32_t* wp0 = &B.nibbles[(p + 0) * B.chunks() + g * chunks_per_group];
+                    const uint32_t* wp1 = &B.nibbles[(p + 1) * B.chunks() + g * chunks_per_group];
+                    const uint32_t* wp2 = &B.nibbles[(p + 2) * B.chunks() + g * chunks_per_group];
+                    const uint32_t* wp3 = &B.nibbles[(p + 3) * B.chunks() + g * chunks_per_group];
+                    for (size_t q = 0; q < chunks_per_group; ++q) {
+                        const __m256i lut_lo_q = _mm256_broadcastsi128_si256(
+                            _mm_loadu_si128(reinterpret_cast<const __m128i*>(lo_g + q * 16))
+                        );
+                        const __m256i lut_hi_q = _mm256_broadcastsi128_si256(
+                            _mm_loadu_si128(reinterpret_cast<const __m128i*>(hi_g + q * 16))
+                        );
+                        const __m256i raw0123 = _mm256_setr_epi32(
+                            static_cast<int>(wp0[q]), static_cast<int>(wp1[q]), 0, 0,
+                            static_cast<int>(wp2[q]), static_cast<int>(wp3[q]), 0, 0);
+                        const __m256i idx0123 = _mm256_unpacklo_epi8(
+                            _mm256_and_si256(raw0123, mask0f_256),
+                            _mm256_and_si256(_mm256_srli_epi16(raw0123, 4), mask0f_256));
+                        const __m256i lo = _mm256_shuffle_epi8(lut_lo_q, idx0123);
+                        const __m256i hi = _mm256_shuffle_epi8(lut_hi_q, idx0123);
+                        const __m256i s16_02 = _mm256_unpacklo_epi8(lo, hi);
+                        const __m256i s16_13 = _mm256_unpackhi_epi8(lo, hi);
+                        vacc0 = _mm256_add_epi32(vacc0, _mm256_cvtepi16_epi32(_mm256_castsi256_si128(s16_02)));
+                        vacc1 = _mm256_add_epi32(vacc1, _mm256_cvtepi16_epi32(_mm256_castsi256_si128(s16_13)));
+                        vacc2 = _mm256_add_epi32(vacc2, _mm256_cvtepi16_epi32(_mm256_extracti128_si256(s16_02, 1)));
+                        vacc3 = _mm256_add_epi32(vacc3, _mm256_cvtepi16_epi32(_mm256_extracti128_si256(s16_13, 1)));
+                    }
+                    int32_t acc4[4][8];
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(acc4[0]), vacc0);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(acc4[1]), vacc1);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(acc4[2]), vacc2);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(acc4[3]), vacc3);
+                    for (size_t sub = 0; sub < 4; ++sub) {
+                        const size_t n_base = (p + sub) * kNr8;
+                        const size_t n_valid = std::min(kNr8, N - n_base);
+                        const uint16_t* sc = &B.scales_bf16[((p + sub) * groups + g) * kNr8];
+                        for (size_t c = 0; c < n_valid; ++c) {
+                            C(static_cast<int64_t>(m), static_cast<int64_t>(n_base + c)) +=
+                                static_cast<float>(acc4[sub][c]) * row_gs * bf16_bits_to_fp32(sc[c]);
+                        }
+                    }
+                }
+#endif
+                for (; p < p_end; ++p) {
+                    const size_t n_base = p * kNr8;
+                    const size_t n_valid = std::min(kNr8, N - n_base);
+                    int32_t acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                    const uint32_t* wp = &B.nibbles[p * B.chunks() + g * chunks_per_group];
+                    for (size_t q = 0; q < chunks_per_group; ++q) {
+                        const uint8_t* lo_q = lo_g + q * 16;
+                        const uint8_t* hi_q = hi_g + q * 16;
+                        for (size_t c = 0; c < kNr8; ++c) {
+                            const uint32_t idx = (wp[q] >> (4 * c)) & 0xFU;
+                            const int16_t s16 = static_cast<int16_t>(
+                                static_cast<uint16_t>(lo_q[idx]) | (static_cast<uint16_t>(hi_q[idx]) << 8));
+                            acc[c] += s16;
+                        }
+                    }
+                    const uint16_t* sc = &B.scales_bf16[(p * groups + g) * kNr8];
+                    for (size_t c = 0; c < n_valid; ++c) {
+                        C(static_cast<int64_t>(m), static_cast<int64_t>(n_base + c)) +=
+                            static_cast<float>(acc[c]) * row_gs * bf16_bits_to_fp32(sc[c]);
+                    }
+                }
+            }
+        }
+    };
+
+    const size_t blocks4 = (B.num_panels + 3) / 4;
+    const size_t b_per_w = (blocks4 + workers - 1) / workers;
+    std::vector<std::thread> pool;
+    pool.reserve(workers > 0 ? workers - 1 : 0);
+    for (size_t w = 1; w < workers; ++w) {
+        const size_t p0 = std::min(B.num_panels, w * b_per_w * 4);
+        const size_t p1 = std::min(B.num_panels, (w + 1) * b_per_w * 4);
+        if (p0 < p1) {
+            pool.emplace_back(run_panels_all_rows, p0, p1);
+        }
+    }
+    run_panels_all_rows(0, std::min(B.num_panels, b_per_w * 4));
+    for (auto& th : pool) th.join();
     return stats;
 }
 

@@ -12,6 +12,13 @@ from typing import Dict, Tuple
 import math
 import torch
 
+try:
+    import triton
+    import triton.language as tl
+    HAS_TRITON = True
+except ImportError:
+    HAS_TRITON = False
+
 
 @dataclass
 class GaLoreState8Bit:
@@ -181,6 +188,103 @@ def copy_to_param_stochastic(param_data: torch.Tensor, value_fp32: torch.Tensor)
     param_data.copy_(rounded.view(torch.float32).to(torch.bfloat16))
 
 
+if HAS_TRITON:
+    @triton.jit
+    def _triton_galore_adam_moments_kernel(
+        r_ptr, mq_ptr, msc_ptr, svq_ptr, svsc_ptr, out_ptr,
+        stride_rn, stride_mn, stride_sn, stride_on,
+        N, beta1, beta2, eps, kappa, floor_x, seed,
+        BLOCK_N: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        offs_base = tl.arange(0, BLOCK_N)
+        m_sc_old = tl.load(msc_ptr + row).to(tl.float32)
+        sv_sc_old = tl.load(svsc_ptr + row).to(tl.float32)
+
+        row_max_m = 1e-12
+        row_max_sv = 1e-30
+        n_blocks = tl.cdiv(N, BLOCK_N)
+        for blk in range(0, n_blocks):
+            offs = blk * BLOCK_N + offs_base
+            mask = offs < N
+            g = tl.load(r_ptr + row * stride_rn + offs, mask=mask, other=0.0).to(tl.float32)
+            mq = tl.load(mq_ptr + row * stride_mn + offs, mask=mask, other=0).to(tl.float32)
+            svq_i = tl.load(svq_ptr + row * stride_sn + offs, mask=mask, other=0)
+            svq = svq_i.to(tl.float32)
+
+            m_prev = mq * m_sc_old
+            sv_prev = tl.where(svq_i > 0, sv_sc_old * tl.math.exp2((svq - 255.0) / kappa), 0.0)
+            v_prev = sv_prev * sv_prev
+
+            m_new = beta1 * m_prev + (1.0 - beta1) * g
+            v_new = beta2 * v_prev + (1.0 - beta2) * (g * g)
+            sv_new = tl.sqrt(tl.maximum(v_new, 0.0))
+
+            norm_g = m_new / (sv_new + eps)
+            tl.store(out_ptr + row * stride_on + offs, norm_g, mask=mask)
+
+            abs_m = tl.where(mask, tl.abs(m_new), 0.0)
+            abs_m = tl.where(abs_m == abs_m, abs_m, 0.0)
+            sv_fin = tl.where(mask & (sv_new == sv_new), sv_new, 0.0)
+            row_max_m = tl.maximum(row_max_m, tl.max(abs_m, axis=0))
+            row_max_sv = tl.maximum(row_max_sv, tl.max(sv_fin, axis=0))
+
+        m_sc_new = tl.maximum(row_max_m / 127.0, 1e-12)
+        sv_sc_new = tl.maximum(row_max_sv, 1e-30)
+
+        for blk in range(0, n_blocks):
+            offs = blk * BLOCK_N + offs_base
+            mask = offs < N
+            g = tl.load(r_ptr + row * stride_rn + offs, mask=mask, other=0.0).to(tl.float32)
+            mq = tl.load(mq_ptr + row * stride_mn + offs, mask=mask, other=0).to(tl.float32)
+            svq_i = tl.load(svq_ptr + row * stride_sn + offs, mask=mask, other=0)
+            svq = svq_i.to(tl.float32)
+
+            m_prev = mq * m_sc_old
+            sv_prev = tl.where(svq_i > 0, sv_sc_old * tl.math.exp2((svq - 255.0) / kappa), 0.0)
+            m_new = beta1 * m_prev + (1.0 - beta1) * g
+            v_new = beta2 * (sv_prev * sv_prev) + (1.0 - beta2) * (g * g)
+            sv_new = tl.sqrt(tl.maximum(v_new, 0.0))
+
+            u_m = tl.rand(seed, row * N + offs)
+            q_m_val = tl.clamp(tl.floor((m_new / m_sc_new) + u_m), -127.0, 127.0)
+            tl.store(mq_ptr + row * stride_mn + offs, q_m_val.to(tl.int8), mask=mask)
+
+            x = tl.maximum(tl.where(sv_new == sv_new, sv_new, 0.0), 0.0) / sv_sc_new
+            xc = tl.maximum(x, floor_x)
+            e = tl.clamp(tl.floor(tl.math.log2(xc) * kappa), -254.0, 0.0)
+            lo = tl.math.exp2(e / kappa)
+            hi = tl.math.exp2(tl.minimum(e + 1.0, 0.0) / kappa)
+            v_lo = lo * lo
+            v_hi = hi * hi
+            p_up = tl.clamp(tl.where(v_hi > v_lo, ((xc * xc) - v_lo) / (v_hi - v_lo), 0.0), 0.0, 1.0)
+            u_sv = tl.rand(seed + 1, row * N + offs)
+            e_q = tl.where(u_sv < p_up, tl.minimum(e + 1.0, 0.0), e)
+            code = tl.where(x > 0.0, tl.clamp(e_q + 255.0, 1.0, 255.0), 0.0)
+            tl.store(svq_ptr + row * stride_sn + offs, code.to(tl.uint8), mask=mask)
+
+        tl.store(msc_ptr + row, m_sc_new)
+        tl.store(svsc_ptr + row, sv_sc_new)
+
+    @triton.jit
+    def _triton_fused_weight_update_bf16_sr_kernel(
+        w_ptr, u_ptr, numel, wd_scale, step_size, seed,
+        BLOCK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < numel
+        w_f = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        u_f = tl.load(u_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        w_new = w_f * wd_scale - step_size * u_f
+        bits = w_new.to(tl.int32, bitcast=True)
+        noise = (tl.rand(seed, offs) * 65536.0).to(tl.int32) & 0xFFFF
+        is_fin = w_new == w_new
+        rounded = tl.where(is_fin, (bits + noise) & -65536, bits)
+        w_bf16 = rounded.to(tl.float32, bitcast=True).to(tl.bfloat16)
+        tl.store(w_ptr + offs, w_bf16, mask=mask)
+
+
 def dequantize_unsigned_uint8(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return q.to(torch.float32) * scale
 
@@ -261,8 +365,12 @@ class LayerWise8BitGaLoreEngine:
         reproject_moments: bool = True,
         refresh_v_fill: bool = True,
         pin_memory: bool = True,
+        offload_mode: str = "auto",
     ) -> None:
         assert proj_bits in (4, 8)
+        if offload_mode not in ("auto", "resident", "async_dma"):
+            raise ValueError(f"offload_mode must be 'auto', 'resident', or 'async_dma', got {offload_mode!r}")
+        self.offload_mode = offload_mode
         self.proj_bits = proj_bits
         self.lazy_subspace = lazy_subspace
         self.cos_sim_threshold = cos_sim_threshold
@@ -299,6 +407,30 @@ class LayerWise8BitGaLoreEngine:
         # full update, the FP32 weight copy, and for BF16 masters the int32 temporaries of the stochastic write).
         # peak_transient_grad_bytes above counts param.grad only and understates the transient by this ratio.
         self.peak_transient_step_bytes = 0
+        self._step_rng_seed = 1001
+
+        cuda_params = [
+            m.weight for _, m in model.named_modules()
+            if hasattr(m, "weight") and isinstance(m.weight, torch.nn.Parameter)
+            and m.weight.ndim == 2 and m.weight.requires_grad and m.weight.is_cuda
+        ]
+        self._resident_gpu = False
+        self._dma_stream = None
+        if cuda_params:
+            state_est_bytes = 0
+            for wp in cuda_params:
+                m_d, n_d = min(wp.shape), max(wp.shape)
+                r_d = min(self.rank, m_d)
+                proj_b = m_d * (r_d if self.proj_bits == 8 else (r_d + 1) // 2)
+                mom_b = 2 * r_d * n_d
+                state_est_bytes += proj_b + mom_b + 16384
+            if offload_mode == "resident":
+                self._resident_gpu = True
+            elif offload_mode == "auto" and torch.cuda.is_available():
+                free_b, _ = torch.cuda.mem_get_info(cuda_params[0].device)
+                self._resident_gpu = (state_est_bytes <= 256 * 1024 * 1024) and (state_est_bytes * 4 < free_b)
+            if not self._resident_gpu and torch.cuda.is_available():
+                self._dma_stream = torch.cuda.Stream(device=cuda_params[0].device)
 
         for _, module in model.named_modules():
             if hasattr(module, "weight") and isinstance(module.weight, torch.nn.Parameter):
@@ -310,18 +442,19 @@ class LayerWise8BitGaLoreEngine:
         transpose = rows > cols
         m, n = (cols, rows) if transpose else (rows, cols)
         r = min(self.rank, m)
+        st_dev = param.device if (self._resident_gpu and param.is_cuda) else torch.device("cpu")
 
         self.states[param] = GaLoreState8Bit(
             step=0,
             rank=r,
             update_proj_gap=self.update_proj_gap,
-            proj_q=(torch.zeros((m, r), dtype=torch.int8) if self.proj_bits == 8
-                    else torch.zeros((m, (r + 1) // 2), dtype=torch.uint8)),
-            proj_scale=torch.ones((m, 1), dtype=torch.float32),
-            exp_avg_q=torch.zeros((r, n), dtype=torch.int8),
-            exp_avg_scale=torch.ones((r, 1), dtype=torch.float32),
-            exp_avg_sq_q=torch.zeros((r, n), dtype=torch.uint8),
-            exp_avg_sq_scale=torch.ones((r, 1), dtype=torch.float32),
+            proj_q=(torch.zeros((m, r), dtype=torch.int8, device=st_dev) if self.proj_bits == 8
+                    else torch.zeros((m, (r + 1) // 2), dtype=torch.uint8, device=st_dev)),
+            proj_scale=torch.ones((m, 1), dtype=torch.float32, device=st_dev),
+            exp_avg_q=torch.zeros((r, n), dtype=torch.int8, device=st_dev),
+            exp_avg_scale=torch.ones((r, 1), dtype=torch.float32, device=st_dev),
+            exp_avg_sq_q=torch.zeros((r, n), dtype=torch.uint8, device=st_dev),
+            exp_avg_sq_scale=torch.ones((r, 1), dtype=torch.float32, device=st_dev),
             transpose=transpose,
             next_svd_step=0,
             proj_bits=self.proj_bits,
@@ -345,6 +478,11 @@ class LayerWise8BitGaLoreEngine:
 
     def _to_host(self, t: torch.Tensor, dst: torch.Tensor = None) -> torch.Tensor:
         src = t.detach()
+        if self._resident_gpu and src.is_cuda:
+            if dst is not None and dst.device == src.device and dst.shape == src.shape and dst.dtype == src.dtype:
+                dst.copy_(src)
+                return dst
+            return src
         if src.is_cuda:
             if (
                 dst is not None
@@ -353,7 +491,16 @@ class LayerWise8BitGaLoreEngine:
                 and dst.dtype == src.dtype
                 and (not self.pin_memory or dst.is_pinned())
             ):
-                dst.copy_(src)
+                if self._dma_stream is not None and self.pin_memory and dst.is_pinned():
+                    if not src.is_contiguous():
+                        src = src.contiguous()
+                    ev = torch.cuda.current_stream(src.device).record_event()
+                    with torch.cuda.stream(self._dma_stream):
+                        self._dma_stream.wait_event(ev)
+                        dst.copy_(src, non_blocking=True)
+                        src.record_stream(self._dma_stream)
+                else:
+                    dst.copy_(src)
                 return dst
             if self.pin_memory and torch.cuda.is_available():
                 try:
@@ -365,7 +512,11 @@ class LayerWise8BitGaLoreEngine:
         return src.cpu()
 
     def _to_device(self, t: torch.Tensor, device: torch.device) -> torch.Tensor:
+        if t.device == device:
+            return t
         if device.type == "cuda" and self.pin_memory and t.is_pinned():
+            if self._dma_stream is not None:
+                self._dma_stream.synchronize()
             return t.to(device, non_blocking=True)
         return t.to(device)
 
@@ -444,41 +595,66 @@ class LayerWise8BitGaLoreEngine:
         st.step += 1
 
         # 2. Project full gradient G_t into compact low-rank core R_t = P_t^T @ G_t in R^{r x n}
-        r_t = p_mat.T @ grad
-
-        # 3. Dequantize 8-bit Adam states from Host Pinned memory:
-        #    Note: exp_avg_sq_q stores the root second moment sqrt(V_{t-1}) in uint8 so its dynamic
-        #    range matches M_{t-1} (preventing <4.4% coordinate underflow to 0 and 10^5x step spikes).
-        m_t = dequantize_signed_int8(
-            self._to_device(st.exp_avg_q, grad.device), self._to_device(st.exp_avg_scale, grad.device)
-        )
-        sqrt_v_prev = dequantize_sqrt_v_log8(
-            self._to_device(st.exp_avg_sq_q, grad.device), self._to_device(st.exp_avg_sq_scale, grad.device)
-        )
-        v_t = sqrt_v_prev * sqrt_v_prev
-
+        r_t = (p_mat.T @ grad).contiguous()
         beta1, beta2 = self.betas
-        m_t.mul_(beta1).add_(r_t, alpha=1.0 - beta1)
-        v_t.mul_(beta2).addcmul_(r_t, r_t, value=1.0 - beta2)
-        sqrt_v_t = torch.sqrt(v_t)
-
-        # Quantize updated moments (M_t and sqrt(V_t)) to 8-bit before transferring to Host RAM
-        q_m, sc_m = quantize_signed_int8_sr(m_t)
-        q_sv, sc_sv = quantize_sqrt_v_log8_sr(sqrt_v_t)
-        st.exp_avg_q = self._to_host(q_m, st.exp_avg_q)
-        st.exp_avg_scale = self._to_host(sc_m, st.exp_avg_scale)
-        st.exp_avg_sq_q = self._to_host(q_sv, st.exp_avg_sq_q)
-        st.exp_avg_sq_scale = self._to_host(sc_sv, st.exp_avg_sq_scale)
-
-        # 4. Bias-corrected low-rank update and projection back to full parameter space: P_t @ N_t
         bias_corr1 = 1.0 - (beta1 ** st.step)
         bias_corr2 = 1.0 - (beta2 ** st.step)
         step_size = self.lr * (math.sqrt(bias_corr2) / bias_corr1) * self.scale_alpha
 
-        norm_grad_lowrank = m_t / (sqrt_v_t + self.eps)
-        full_update = p_mat @ norm_grad_lowrank
-        if st.transpose:
-            full_update = full_update.T
+        # 3. Fused Triton Log-8 + Int8-SR Adam update when moments live on CUDA, or standard path
+        if HAS_TRITON and r_t.is_cuda and self._resident_gpu and st.exp_avg_q.is_cuda:
+            r_rows, n_cols = r_t.shape
+            norm_grad_lowrank = torch.empty_like(r_t)
+            self._step_rng_seed = (self._step_rng_seed + 17) & 0x7FFFFFFF
+            _triton_galore_adam_moments_kernel[(r_rows,)](
+                r_t, st.exp_avg_q, st.exp_avg_scale, st.exp_avg_sq_q, st.exp_avg_sq_scale, norm_grad_lowrank,
+                r_t.stride(0), st.exp_avg_q.stride(0), st.exp_avg_sq_q.stride(0), norm_grad_lowrank.stride(0),
+                n_cols, float(beta1), float(beta2), float(self.eps), float(SQRT_V_LOG8_KAPPA),
+                float(2.0 ** (-254.0 / SQRT_V_LOG8_KAPPA)), int(self._step_rng_seed),
+                BLOCK_N=1024,
+            )
+            full_update = p_mat @ norm_grad_lowrank
+            if st.transpose:
+                full_update = full_update.T
+            full_update = full_update.contiguous()
+            if param.data.dtype == torch.bfloat16 and param.data.is_cuda:
+                numel_w = param.data.numel()
+                wd_scale = 1.0 - (self.lr * self.weight_decay if self.weight_decay > 0.0 else 0.0)
+                live = param.grad.numel() * param.grad.element_size() + full_update.numel() * 4 + grad.numel() * 4
+                if live > self.peak_transient_step_bytes:
+                    self.peak_transient_step_bytes = live
+                self._step_rng_seed = (self._step_rng_seed + 31) & 0x7FFFFFFF
+                _triton_fused_weight_update_bf16_sr_kernel[(triton.cdiv(numel_w, 1024),)](
+                    param.data.view(-1), full_update.view(-1), numel_w,
+                    float(wd_scale), float(step_size), int(self._step_rng_seed),
+                    BLOCK=1024,
+                )
+                return
+        else:
+            m_t = dequantize_signed_int8(
+                self._to_device(st.exp_avg_q, grad.device), self._to_device(st.exp_avg_scale, grad.device)
+            )
+            sqrt_v_prev = dequantize_sqrt_v_log8(
+                self._to_device(st.exp_avg_sq_q, grad.device), self._to_device(st.exp_avg_sq_scale, grad.device)
+            )
+            v_t = sqrt_v_prev * sqrt_v_prev
+
+            m_t.mul_(beta1).add_(r_t, alpha=1.0 - beta1)
+            v_t.mul_(beta2).addcmul_(r_t, r_t, value=1.0 - beta2)
+            sqrt_v_t = torch.sqrt(v_t)
+
+            # Quantize updated moments (M_t and sqrt(V_t)) to 8-bit before transferring to Host RAM
+            q_m, sc_m = quantize_signed_int8_sr(m_t)
+            q_sv, sc_sv = quantize_sqrt_v_log8_sr(sqrt_v_t)
+            st.exp_avg_q = self._to_host(q_m, st.exp_avg_q)
+            st.exp_avg_scale = self._to_host(sc_m, st.exp_avg_scale)
+            st.exp_avg_sq_q = self._to_host(q_sv, st.exp_avg_sq_q)
+            st.exp_avg_sq_scale = self._to_host(sc_sv, st.exp_avg_sq_scale)
+
+            norm_grad_lowrank = m_t / (sqrt_v_t + self.eps)
+            full_update = p_mat @ norm_grad_lowrank
+            if st.transpose:
+                full_update = full_update.T
 
         # Apply decoupled weight decay and low-rank projected step in-place
         w_fp32 = param.data.to(torch.float32)

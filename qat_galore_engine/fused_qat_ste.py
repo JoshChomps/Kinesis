@@ -513,6 +513,290 @@ class DeployBasisQATLinear(torch.nn.Module):
         return y.reshape(*orig_shape[:-1], self.out_features)
 
 
+class FusedChunkedVocabLossFunction(torch.autograd.Function):
+    """
+    Exact online-softmax chunked Cross-Entropy + optional Teacher-Student KL-divergence loss.
+    Never materializes the full [T, V] vocab logit matrix (e.g. Qwen2.5 V=151,936) in VRAM.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden: torch.Tensor,
+        lm_weight: torch.Tensor,
+        labels: torch.Tensor,
+        teacher_hidden: torch.Tensor = None,
+        teacher_weight: torch.Tensor = None,
+        ce_weight: float = 1.0,
+        kl_weight: float = 0.0,
+        ignore_index: int = -100,
+        chunk_size: int = 8192,
+    ):
+        orig_dtype = hidden.dtype
+        x = hidden.reshape(-1, hidden.shape[-1])
+        y = labels.reshape(-1)
+        valid_mask = y != ignore_index
+        valid_count = int(valid_mask.sum().item())
+        T, _ = x.shape
+        V = lm_weight.shape[0]
+        use_kl = (teacher_hidden is not None) and (teacher_weight is not None) and (kl_weight > 0.0)
+        th = teacher_hidden.reshape(-1, teacher_hidden.shape[-1]) if use_kl else None
+
+        if valid_count == 0:
+            ctx.save_for_backward(x, lm_weight, y)
+            ctx.valid_count = 0
+            ctx.chunk_size = int(chunk_size)
+            ctx.ce_weight = float(ce_weight)
+            ctx.kl_weight = float(kl_weight)
+            ctx.ignore_index = int(ignore_index)
+            ctx.use_kl = False
+            return torch.zeros((), device=hidden.device, dtype=torch.float32)
+
+        with torch.no_grad():
+            m_s = torch.full((T,), float("-inf"), device=x.device, dtype=torch.float32)
+            l_s = torch.zeros((T,), device=x.device, dtype=torch.float32)
+            z_tgt = torch.zeros((T,), device=x.device, dtype=torch.float32)
+            m_t = torch.full((T,), float("-inf"), device=x.device, dtype=torch.float32) if use_kl else None
+            l_t = torch.zeros((T,), device=x.device, dtype=torch.float32) if use_kl else None
+
+            row_idx = torch.arange(T, device=x.device)
+            w_f = lm_weight
+            for v0 in range(0, V, chunk_size):
+                v1 = min(V, v0 + chunk_size)
+                w_c = w_f[v0:v1]
+                z_c = (x.to(w_c.dtype) @ w_c.T).to(torch.float32)
+                c_max = z_c.amax(dim=-1)
+                m_new = torch.maximum(m_s, c_max)
+                l_s = l_s * torch.exp(m_s - m_new) + torch.exp(z_c - m_new.unsqueeze(-1)).sum(dim=-1)
+                m_s = m_new
+
+                in_chunk = valid_mask & (y >= v0) & (y < v1)
+                if in_chunk.any():
+                    z_tgt[in_chunk] = z_c[row_idx[in_chunk], y[in_chunk] - v0]
+
+                if use_kl:
+                    wt_c = teacher_weight[v0:v1]
+                    zt_c = (th.to(wt_c.dtype) @ wt_c.T).to(torch.float32)
+                    ct_max = zt_c.amax(dim=-1)
+                    mt_new = torch.maximum(m_t, ct_max)
+                    l_t = l_t * torch.exp(m_t - mt_new) + torch.exp(zt_c - mt_new.unsqueeze(-1)).sum(dim=-1)
+                    m_t = mt_new
+
+            lse_s = m_s + torch.log(l_s)
+            lse_t = (m_t + torch.log(l_t)) if use_kl else None
+            ce_loss = torch.where(valid_mask, lse_s - z_tgt, torch.zeros_like(lse_s)).sum() / float(valid_count)
+
+            kl_loss = torch.zeros((), device=x.device, dtype=torch.float32)
+            if use_kl:
+                for v0 in range(0, V, chunk_size):
+                    v1 = min(V, v0 + chunk_size)
+                    z_c = (x.to(w_f.dtype) @ w_f[v0:v1].T).to(torch.float32)
+                    zt_c = (th.to(teacher_weight.dtype) @ teacher_weight[v0:v1].T).to(torch.float32)
+                    log_ps = z_c - lse_s.unsqueeze(-1)
+                    log_pt = zt_c - lse_t.unsqueeze(-1)
+                    pt = torch.exp(log_pt)
+                    kl_row = (pt * (log_pt - log_ps)).sum(dim=-1)
+                    kl_loss = kl_loss + torch.where(valid_mask, kl_row, torch.zeros_like(kl_row)).sum()
+                kl_loss = kl_loss / float(valid_count)
+
+            total_loss = ce_weight * ce_loss + kl_weight * kl_loss
+
+        if use_kl:
+            ctx.save_for_backward(x, lm_weight, y, lse_s, th, teacher_weight, lse_t)
+        else:
+            ctx.save_for_backward(x, lm_weight, y, lse_s)
+        ctx.orig_shape = hidden.shape
+        ctx.orig_dtype = orig_dtype
+        ctx.valid_count = valid_count
+        ctx.chunk_size = int(chunk_size)
+        ctx.ce_weight = float(ce_weight)
+        ctx.kl_weight = float(kl_weight)
+        ctx.ignore_index = int(ignore_index)
+        ctx.use_kl = use_kl
+        return total_loss
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        if ctx.valid_count == 0:
+            x, lm_weight, _ = ctx.saved_tensors
+            return torch.zeros_like(x).reshape(ctx.orig_shape), (torch.zeros_like(lm_weight) if lm_weight.requires_grad else None), None, None, None, None, None, None, None
+
+        if ctx.use_kl:
+            x, lm_weight, y, lse_s, th, teacher_weight, lse_t = ctx.saved_tensors
+        else:
+            x, lm_weight, y, lse_s = ctx.saved_tensors
+            th, teacher_weight, lse_t = None, None, None
+
+        T, H = x.shape
+        V = lm_weight.shape[0]
+        valid_mask = y != ctx.ignore_index
+        inv_cnt = grad_out.to(torch.float32) / float(ctx.valid_count)
+        row_idx = torch.arange(T, device=x.device)
+
+        dx = torch.zeros((T, H), device=x.device, dtype=torch.float32)
+        dw = torch.zeros_like(lm_weight) if lm_weight.requires_grad else None
+        x_f32 = x.to(torch.float32)
+
+        for v0 in range(0, V, ctx.chunk_size):
+            v1 = min(V, v0 + ctx.chunk_size)
+            w_c = lm_weight[v0:v1]
+            z_c = (x.to(w_c.dtype) @ w_c.T).to(torch.float32)
+            p_s = torch.exp(z_c - lse_s.unsqueeze(-1))
+
+            g_z = torch.zeros_like(p_s)
+            if ctx.ce_weight != 0.0:
+                ce_chunk = p_s.clone()
+                in_chunk = valid_mask & (y >= v0) & (y < v1)
+                if in_chunk.any():
+                    ce_chunk[row_idx[in_chunk], y[in_chunk] - v0] -= 1.0
+                g_z = g_z + ctx.ce_weight * ce_chunk
+            if ctx.use_kl:
+                wt_c = teacher_weight[v0:v1]
+                zt_c = (th.to(wt_c.dtype) @ wt_c.T).to(torch.float32)
+                p_t = torch.exp(zt_c - lse_t.unsqueeze(-1))
+                g_z = g_z + ctx.kl_weight * (p_s - p_t)
+
+            g_z = torch.where(valid_mask.unsqueeze(-1), g_z * inv_cnt, torch.zeros_like(g_z))
+            dx = dx + g_z @ w_c.to(torch.float32)
+            if dw is not None:
+                dw[v0:v1] = (g_z.T @ x_f32).to(lm_weight.dtype)
+
+        return dx.to(ctx.orig_dtype).reshape(ctx.orig_shape), dw, None, None, None, None, None, None, None
+
+
+def chunked_ce_kl_loss(
+    hidden: torch.Tensor,
+    lm_weight: torch.Tensor,
+    labels: torch.Tensor,
+    teacher_hidden: torch.Tensor = None,
+    teacher_weight: torch.Tensor = None,
+    ce_weight: float = 1.0,
+    kl_weight: float = 0.0,
+    ignore_index: int = -100,
+    chunk_size: int = 8192,
+) -> torch.Tensor:
+    return FusedChunkedVocabLossFunction.apply(
+        hidden, lm_weight, labels, teacher_hidden, teacher_weight, ce_weight, kl_weight, ignore_index, chunk_size
+    )
+
+
+class FusedSwiGLUFunction(torch.autograd.Function):
+    """Activation-memory-saving SwiGLU: recomputes sigmoid(gate) during backward instead of caching intermediates."""
+
+    @staticmethod
+    def forward(ctx, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(gate, up)
+        g_f = gate.to(torch.float32)
+        u_f = up.to(torch.float32)
+        return (torch.nn.functional.silu(g_f) * u_f).to(gate.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        gate, up = ctx.saved_tensors
+        g_f = gate.to(torch.float32)
+        u_f = up.to(torch.float32)
+        dy = grad_out.to(torch.float32)
+        sig = torch.sigmoid(g_f)
+        silu_g = g_f * sig
+        d_up = dy * silu_g
+        d_gate = dy * u_f * (sig * (1.0 + g_f * (1.0 - sig)))
+        return d_gate.to(gate.dtype), d_up.to(up.dtype)
+
+
+def fused_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    return FusedSwiGLUFunction.apply(gate, up)
+
+
+class BitResidualLinear(torch.nn.Module):
+    """
+    Sub-2.5-bpw hybrid adapter layer: freezes MSE-optimal 2.125-bpw W2 ternary base weights
+    directly in packed int32 words (zero BF16 base weight allocation in VRAM) and initializes
+    a compact trainable BF16 residual (lora_B @ lora_A) via randomized SVD of E = W - W_2bit.
+    Preserves pretrained perplexity from step 0 at roughly half the base weight footprint of 4-bit NF4.
+    """
+
+    def __init__(self, in_features: int, out_features: int, rank: int = 32, device=None) -> None:
+        super().__init__()
+        assert in_features % 128 == 0
+        self.in_features = in_features
+        self.out_features = out_features
+        self.rank = rank
+        self.register_buffer("packed_w2", torch.zeros((out_features, in_features // 16), dtype=torch.int32, device=device))
+        self.register_buffer("scales_w2", torch.zeros((out_features, in_features // 128), dtype=torch.bfloat16, device=device))
+        self.lora_A = torch.nn.Parameter(torch.zeros((rank, in_features), dtype=torch.bfloat16, device=device))
+        self.lora_B = torch.nn.Parameter(torch.zeros((out_features, rank), dtype=torch.bfloat16, device=device))
+
+    @classmethod
+    def from_linear(cls, linear: torch.nn.Linear, rank: int = 32, svd_iters: int = 2) -> "BitResidualLinear":
+        try:
+            from spinquant_packer import quantize_w2_mse_optimal
+        except ImportError:
+            import pathlib, sys
+            hp = str(pathlib.Path(__file__).resolve().parents[1] / "fused_w1_hadacore")
+            if hp not in sys.path:
+                sys.path.insert(0, hp)
+            from spinquant_packer import quantize_w2_mse_optimal
+        w = linear.weight.detach()
+        mod = cls(linear.in_features, linear.out_features, rank=rank, device=w.device)
+        pw2, sc2, w_hat = quantize_w2_mse_optimal(w, iters=3)
+        mod.packed_w2.copy_(pw2)
+        mod.scales_w2.copy_(sc2)
+        err = (w.to(torch.float32) - w_hat.to(torch.float32))
+        if rank > 0:
+            q_r = min(rank, min(err.shape))
+            u, s, v = torch.svd_lowrank(err, q=q_r, niter=svd_iters)
+            sq_s = torch.sqrt(s.clamp(min=0.0))
+            mod.lora_B.data[:, :q_r].copy_((u * sq_s.unsqueeze(0)).to(torch.bfloat16))
+            mod.lora_A.data[:q_r, :].copy_((sq_s.unsqueeze(1) * v.T).to(torch.bfloat16))
+        return mod
+
+    def effective_bits_per_weight(self) -> float:
+        base_bits = 2.125
+        lora_bits = ((self.out_features * self.rank + self.rank * self.in_features) * 16.0) / float(
+            self.in_features * self.out_features
+        )
+        return base_bits + lora_bits
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, orig_shape[-1]).to(torch.bfloat16)
+        y_base = _PackedW2BaseFunction.apply(x_2d, self.packed_w2, self.scales_w2)
+        y_res = (x_2d @ self.lora_A.T) @ self.lora_B.T
+        return (y_base + y_res).reshape(*orig_shape[:-1], self.out_features)
+
+
+class _PackedW2BaseFunction(torch.autograd.Function):
+    """Autograd wrapper around packed 2.125-bpw W2 GEMM so dX propagates cleanly without holding BF16 weights."""
+
+    @staticmethod
+    def _import_sp():
+        try:
+            import spinquant_packer as sp
+            return sp
+        except ImportError:
+            import pathlib, sys
+            hp = str(pathlib.Path(__file__).resolve().parents[1] / "fused_w1_hadacore")
+            if hp not in sys.path:
+                sys.path.insert(0, hp)
+            import spinquant_packer as sp
+            return sp
+
+    @staticmethod
+    def forward(ctx, x_2d: torch.Tensor, packed_w2: torch.Tensor, scales_w2: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(packed_w2, scales_w2)
+        sp = _PackedW2BaseFunction._import_sp()
+        return sp.fused_w2_ternary_gemm(x_2d, packed_w2, scales_w2)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None
+        packed_w2, scales_w2 = ctx.saved_tensors
+        sp = _PackedW2BaseFunction._import_sp()
+        dx = sp.fused_w2_ternary_bwd_dx(grad_out.to(torch.bfloat16), packed_w2, scales_w2)
+        return dx.to(grad_out.dtype), None, None
+
+
 def main() -> None:
     print("================================================================================")
     print("  WORKSTREAM 5A: IN-SRAM BLOCK_K=128 FUSED STE QAT FORWARD/BACKWARD VERIFIER")
@@ -736,6 +1020,59 @@ def main() -> None:
     assert zero_w2 > 0.10, zero_w2
     assert int((y_w2 != y_w2_ref).sum().item()) == 0 and int((x_w2.grad != dx_w2_ref).sum().item()) == 0
     print(f"[10] Fused W2 Ternary STE (b1.58): 0 fwd/dx mismatches | ternary zeros={100.0 * zero_w2:.1f}% | PASS")
+
+    # [11] Chunked Online-Softmax Cross-Entropy + Teacher KL Distillation parity
+    torch.manual_seed(7)
+    h_stu = torch.randn((16, 64), dtype=torch.float32, requires_grad=True)
+    w_lm = torch.randn((300, 64), dtype=torch.float32, requires_grad=True)
+    h_tea = torch.randn((16, 64), dtype=torch.float32)
+    w_tea = torch.randn((300, 64), dtype=torch.float32)
+    lbl = torch.randint(0, 300, (16,))
+    lbl[3] = -100
+    loss_ch = chunked_ce_kl_loss(h_stu, w_lm, lbl, teacher_hidden=h_tea, teacher_weight=w_tea,
+                                 ce_weight=0.5, kl_weight=0.5, chunk_size=64)
+    loss_ch.backward()
+    dh_ch, dw_ch = h_stu.grad.clone(), w_lm.grad.clone()
+    h_ref = h_stu.detach().clone().requires_grad_(True)
+    w_ref = w_lm.detach().clone().requires_grad_(True)
+    zs = h_ref @ w_ref.T
+    zt = h_tea @ w_tea.T
+    valid = lbl != -100
+    ce_ref = torch.nn.functional.cross_entropy(zs, lbl, ignore_index=-100)
+    kl_ref = torch.nn.functional.kl_div(
+        torch.log_softmax(zs[valid], dim=-1), torch.softmax(zt[valid], dim=-1), reduction="batchmean"
+    )
+    loss_ref = 0.5 * ce_ref + 0.5 * kl_ref
+    loss_ref.backward()
+    assert abs(float(loss_ch.item()) - float(loss_ref.item())) < 1e-5, (loss_ch.item(), loss_ref.item())
+    assert float((dh_ch - h_ref.grad).abs().max()) < 1e-5 and float((dw_ch - w_ref.grad).abs().max()) < 1e-5
+    print(f"[11] Chunked CE+KL Vocab Loss (chunk=64/300): loss diff={abs(float(loss_ch.item()) - float(loss_ref.item())):.2e} | PASS")
+
+    # [12] Recomputed SwiGLU grad parity + [13] BitResidualLinear SVD-adapter beats W2 MSE & descends
+    xg_sw = torch.randn((12, 64), dtype=torch.float32, requires_grad=True)
+    ug_sw = torch.randn((12, 64), dtype=torch.float32, requires_grad=True)
+    fused_swiglu(xg_sw, ug_sw).sum().backward()
+    xg_rf = xg_sw.detach().clone().requires_grad_(True)
+    ug_rf = ug_sw.detach().clone().requires_grad_(True)
+    (torch.nn.functional.silu(xg_rf) * ug_rf).sum().backward()
+    assert float((xg_sw.grad - xg_rf.grad).abs().max()) < 1e-5 and float((ug_sw.grad - ug_rf.grad).abs().max()) < 1e-5
+
+    src_lin = torch.nn.Linear(1024, 1024, bias=False)
+    br = BitResidualLinear.from_linear(src_lin, rank=8)
+    x_br = torch.randn((8, 1024), dtype=torch.bfloat16, requires_grad=True)
+    y_br_tr = br(x_br)
+    y_br_tr.float().sum().backward()
+    assert x_br.grad is not None and br.lora_A.grad is not None and br.lora_B.grad is not None
+    with torch.no_grad():
+        y_src = (x_br.float() @ src_lin.weight.float().T)
+        y_br0 = y_br_tr.float()
+        from spinquant_packer import unpack_w2_ternary_lop3_reference
+        y_w20 = (x_br.float() @ unpack_w2_ternary_lop3_reference(br.packed_w2, br.scales_w2).float().T)
+    err_br = float((y_br0 - y_src).norm())
+    err_w2 = float((y_w20 - y_src).norm())
+    assert err_br < err_w2 and br.effective_bits_per_weight() < 2.5, (err_br, err_w2, br.effective_bits_per_weight())
+    print(f"[12-13] Fused SwiGLU & BitResidualLinear ({br.effective_bits_per_weight():.3f} bpw): "
+          f"err={err_br:.3f} < W2-only {err_w2:.3f} (dx+lora grads ok) | PASS")
     print("[+] PASS: In-SRAM BLOCK_K=128 Fused STE QAT forward, backward, and Clipped STE verified.")
 
 

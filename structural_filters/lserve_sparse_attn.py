@@ -80,19 +80,41 @@ def quantize_kv_pages_int4_hadamard(
     if key_quant_mode not in ("per_token", "per_channel"):
         raise ValueError(f"key_quant_mode must be 'per_token' or 'per_channel', got {key_quant_mode!r}")
     B, H, S, D = k.shape
-    assert S % page_size == 0 and D % 16 == 0
-    num_pages = S // page_size
+    assert S > 0 and D % 16 == 0
+    orig_seq_len = S
+    pad_len = (page_size - (S % page_size)) % page_size
+    if pad_len > 0:
+        pad_k = torch.zeros((B, H, pad_len, D), dtype=k.dtype, device=k.device)
+        pad_v = torch.zeros((B, H, pad_len, D), dtype=v.dtype, device=v.device)
+        k_in = torch.cat([k, pad_k], dim=2)
+        v_in = torch.cat([v, pad_v], dim=2)
+    else:
+        k_in, v_in = k, v
+    S_pad = orig_seq_len + pad_len
+    num_pages = S_pad // page_size
 
     h_mat = build_block_hadamard_16(D, k.device)
-    k_rot = (k.to(torch.float32) @ h_mat) if key_quant_mode == "per_token" else k.to(torch.float32)
-    v_rot = v.to(torch.float32) @ h_mat
+    k_rot = (k_in.to(torch.float32) @ h_mat) if key_quant_mode == "per_token" else k_in.to(torch.float32)
+    v_rot = v_in.to(torch.float32) @ h_mat
 
     k_pages = k_rot.view(B, H, num_pages, page_size, D)
     v_pages = v_rot.view(B, H, num_pages, page_size, D)
 
+    # Mask out padded tail positions on the final page when computing centroid min/max bounds
+    if pad_len > 0:
+        tok_global = torch.arange(S_pad, device=k.device).view(1, 1, num_pages, page_size, 1)
+        valid_tok = tok_global < orig_seq_len
+        k_for_min = torch.where(valid_tok, k_pages, torch.full_like(k_pages, float("inf")))
+        k_for_max = torch.where(valid_tok, k_pages, torch.full_like(k_pages, float("-inf")))
+        k_min_raw = k_for_min.amin(dim=3)
+        k_max_raw = k_for_max.amax(dim=3)
+    else:
+        k_min_raw = k_pages.amin(dim=3)
+        k_max_raw = k_pages.amax(dim=3)
+
     # Per-page channel-wise min and max key centroids for upper-bound inner product scoring
-    k_page_min = bf16_round_outward(k_pages.amin(dim=3), toward_pos_inf=False)  # [B, H, num_pages, D]
-    k_page_max = bf16_round_outward(k_pages.amax(dim=3), toward_pos_inf=True)   # [B, H, num_pages, D]
+    k_page_min = bf16_round_outward(k_min_raw, toward_pos_inf=False)  # [B, H, num_pages, D]
+    k_page_max = bf16_round_outward(k_max_raw, toward_pos_inf=True)   # [B, H, num_pages, D]
 
     v_scale = (v_pages.abs().amax(dim=-1, keepdim=True) / 7.0).clamp(min=1e-6).to(torch.bfloat16)
     v_ratio = v_pages / v_scale.to(torch.float32)
@@ -134,6 +156,7 @@ def quantize_kv_pages_int4_hadamard(
 
     return {
         "key_quant_mode": key_quant_mode,
+        "orig_seq_len": orig_seq_len,
         "k_int4": k_int4,
         "v_int4": v_int4,
         "k_packed_u8": k_packed_u8,
@@ -144,6 +167,98 @@ def quantize_kv_pages_int4_hadamard(
         "k_page_max": k_page_max,
         "h_mat": h_mat,
     }
+
+
+if HAS_TRITON:
+    @triton.jit
+    def _lserve_sparse_attn_triton_kernel(
+        q_ptr, k_u8_ptr, v_u8_ptr, k_sc_ptr, v_sc_ptr, k_min_ptr, k_max_ptr,
+        act_ptr, out_ptr,
+        H, Sq, num_pages, orig_seq_len, q_offset, qk_scale_log2,
+        stride_qb, stride_qh, stride_qm, stride_qd,
+        stride_kb, stride_kh, stride_kp, stride_kt, stride_kd,
+        stride_ksb, stride_ksh, stride_ksp, stride_kst,
+        stride_vsb, stride_vsh, stride_vsp, stride_vst,
+        stride_kmb, stride_kmh, stride_kmp, stride_kmd,
+        stride_ab, stride_ah, stride_ap,
+        stride_ob, stride_oh, stride_om, stride_od,
+        PAGE_SIZE: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        HALF_D: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        PER_CHANNEL_K: tl.constexpr,
+        IS_CAUSAL: tl.constexpr,
+    ):
+        pid_bh = tl.program_id(0)
+        pid_m = tl.program_id(1)
+        b = pid_bh // H
+        h = pid_bh % H
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, HEAD_DIM)
+        offs_hd = tl.arange(0, HALF_D)
+        offs_t = tl.arange(0, PAGE_SIZE)
+
+        q_ptrs = q_ptr + b * stride_qb + h * stride_qh + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd
+        q_mask = (offs_m[:, None] < Sq) & (offs_d[None, :] < HEAD_DIM)
+        q_tile = tl.load(q_ptrs, mask=q_mask, other=0.0).to(tl.bfloat16)
+
+        m_i = tl.full((BLOCK_M,), float("-inf"), dtype=tl.float32)
+        l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+        q_pos = q_offset + offs_m
+
+        k_base = k_u8_ptr + b * stride_kb + h * stride_kh
+        v_base = v_u8_ptr + b * stride_kb + h * stride_kh
+        act_base = act_ptr + b * stride_ab + h * stride_ah
+        max_q_block = q_offset + tl.minimum((pid_m + 1) * BLOCK_M - 1, Sq - 1)
+
+        for p in range(0, num_pages):
+            p_start = p * PAGE_SIZE
+            in_horizon = (not IS_CAUSAL) or (p_start <= max_q_block)
+            is_act = tl.load(act_base + p * stride_ap).to(tl.int32) if in_horizon else 0
+            if is_act != 0:
+                k_u8 = tl.load(k_base + p * stride_kp + offs_t[:, None] * stride_kt + offs_hd[None, :] * stride_kd)
+                k_even_f = (k_u8 & 0x0F).to(tl.float32)
+                k_odd_f = ((k_u8 >> 4) & 0x0F).to(tl.float32)
+                k_u4_f = tl.reshape(tl.join(k_even_f, k_odd_f), (PAGE_SIZE, HEAD_DIM))
+
+                if PER_CHANNEL_K:
+                    k_min_p = tl.load(k_min_ptr + b * stride_kmb + h * stride_kmh + p * stride_kmp + offs_d * stride_kmd).to(tl.float32)
+                    k_max_p = tl.load(k_max_ptr + b * stride_kmb + h * stride_kmh + p * stride_kmp + offs_d * stride_kmd).to(tl.float32)
+                    k_span_p = tl.maximum(k_max_p - k_min_p, 1e-6)
+                    k_deq = (k_min_p[None, :] + (k_u4_f / 15.0) * k_span_p[None, :]).to(tl.bfloat16)
+                else:
+                    k_sc_p = tl.load(k_sc_ptr + b * stride_ksb + h * stride_ksh + p * stride_ksp + offs_t * stride_kst).to(tl.float32)
+                    k_deq = ((k_u4_f - 8.0) * k_sc_p[:, None]).to(tl.bfloat16)
+
+                qk = tl.dot(q_tile, tl.trans(k_deq), out_dtype=tl.float32) * qk_scale_log2
+                k_pos = p_start + offs_t
+                valid_kv = k_pos[None, :] < orig_seq_len
+                if IS_CAUSAL:
+                    valid_kv = valid_kv & (k_pos[None, :] <= q_pos[:, None])
+                qk = tl.where(valid_kv, qk, -1.0e30)
+
+                row_max = tl.max(qk, axis=1)
+                has_valid = row_max > -1.0e29
+                m_new = tl.where(has_valid, tl.maximum(m_i, row_max), m_i)
+                alpha = tl.where((m_i > -1.0e29) & has_valid, tl.math.exp2(m_i - m_new), 0.0)
+                p_vals = tl.where(valid_kv & has_valid[:, None], tl.math.exp2(qk - m_new[:, None]), 0.0)
+
+                v_u8 = tl.load(v_base + p * stride_kp + offs_t[:, None] * stride_kt + offs_hd[None, :] * stride_kd)
+                v_even_f = (v_u8 & 0x0F).to(tl.float32) - 8.0
+                v_odd_f = ((v_u8 >> 4) & 0x0F).to(tl.float32) - 8.0
+                v_i4_f = tl.reshape(tl.join(v_even_f, v_odd_f), (PAGE_SIZE, HEAD_DIM))
+                v_sc_p = tl.load(v_sc_ptr + b * stride_vsb + h * stride_vsh + p * stride_vsp + offs_t * stride_vst).to(tl.float32)
+                v_deq = (v_i4_f * v_sc_p[:, None]).to(tl.bfloat16)
+
+                acc = acc * alpha[:, None] + tl.dot(p_vals.to(tl.bfloat16), v_deq, out_dtype=tl.float32)
+                l_i = l_i * alpha + tl.sum(p_vals, axis=1)
+                m_i = m_new
+
+        out_vals = tl.where(l_i[:, None] > 0.0, acc / l_i[:, None], 0.0)
+        o_ptrs = out_ptr + b * stride_ob + h * stride_oh + offs_m[:, None] * stride_om + offs_d[None, :] * stride_od
+        tl.store(o_ptrs, out_vals, mask=q_mask)
 
 
 def unpack_kv_pages_u8_to_int8(packed_u8: torch.Tensor) -> torch.Tensor:
@@ -332,40 +447,72 @@ def lserve_sparse_hadamard_attention(
         active_mask[:, retr_idx] = retr_active
 
     # Unpack & dequantize only the active packed uint8 INT4 KV pages and evaluate attention
+    orig_seq_len = int(kv_cache.get("orig_seq_len", num_pages * page_size))
     out_rot = torch.zeros((B, H, Sq, D), dtype=torch.float32, device=q.device)
-    total_pages_evaluated = 0
-    if is_causal:
-        q_pos = q_offset + torch.arange(Sq, device=q.device)
+    total_pages_evaluated = int(active_mask.sum().item())
+
+    if (
+        HAS_TRITON
+        and q.is_cuda
+        and k_packed_u8.is_cuda
+        and (D in (32, 64, 128))
+        and (page_size in (16, 32, 64))
+    ):
+        q_in = q_rot.to(torch.bfloat16).contiguous()
+        k_u8_c = k_packed_u8.contiguous()
+        v_u8_c = v_packed_u8.contiguous()
+        k_sc_c = (k_scale.squeeze(-1) if k_mode == "per_token" else v_scale.squeeze(-1)).to(torch.float32).contiguous()
+        v_sc_c = v_scale.squeeze(-1).to(torch.float32).contiguous()
+        k_min_c = k_min.to(torch.float32).contiguous()
+        k_max_c = k_max.to(torch.float32).contiguous()
+        act_u8 = active_mask.to(torch.uint8).contiguous()
+        bm = 16
+        grid = (B * H, triton.cdiv(Sq, bm))
+        qk_scale_log2 = scale_factor * 1.4426950408889634
+        _lserve_sparse_attn_triton_kernel[grid](
+            q_in, k_u8_c, v_u8_c, k_sc_c, v_sc_c, k_min_c, k_max_c,
+            act_u8, out_rot,
+            H, Sq, num_pages, orig_seq_len, int(q_offset), qk_scale_log2,
+            q_in.stride(0), q_in.stride(1), q_in.stride(2), q_in.stride(3),
+            k_u8_c.stride(0), k_u8_c.stride(1), k_u8_c.stride(2), k_u8_c.stride(3), k_u8_c.stride(4),
+            k_sc_c.stride(0), k_sc_c.stride(1), k_sc_c.stride(2), k_sc_c.stride(3),
+            v_sc_c.stride(0), v_sc_c.stride(1), v_sc_c.stride(2), v_sc_c.stride(3),
+            k_min_c.stride(0), k_min_c.stride(1), k_min_c.stride(2), k_min_c.stride(3),
+            act_u8.stride(0), act_u8.stride(1), act_u8.stride(2),
+            out_rot.stride(0), out_rot.stride(1), out_rot.stride(2), out_rot.stride(3),
+            PAGE_SIZE=page_size, HEAD_DIM=D, HALF_D=D // 2, BLOCK_M=bm,
+            PER_CHANNEL_K=(k_mode == "per_channel"), IS_CAUSAL=bool(is_causal),
+        )
+    else:
+        q_pos = (q_offset + torch.arange(Sq, device=q.device)) if is_causal else None
         tok_offs = torch.arange(page_size, device=q.device)
+        for b in range(B):
+            for h in range(H):
+                sel_pages = torch.nonzero(active_mask[b, h], as_tuple=False).squeeze(-1)
+                n_sel = int(sel_pages.numel())
+                if n_sel == 0:
+                    continue
 
-    for b in range(B):
-        for h in range(H):
-            sel_pages = torch.nonzero(active_mask[b, h], as_tuple=False).squeeze(-1)
-            n_sel = int(sel_pages.numel())
-            total_pages_evaluated += n_sel
-            if n_sel == 0:
-                continue
+                v_unpacked_i8 = unpack_kv_pages_u8_to_int8(v_packed_u8[b, h, sel_pages])
 
-            v_unpacked_i8 = unpack_kv_pages_u8_to_int8(v_packed_u8[b, h, sel_pages])
+                if k_mode == "per_channel":
+                    k_u4 = unpack_kv_pages_u8_to_uint4(k_packed_u8[b, h, sel_pages]).to(torch.float32)
+                    k_min_sel = k_min[b, h, sel_pages].unsqueeze(1)
+                    k_span_sel = (k_max[b, h, sel_pages] - k_min[b, h, sel_pages]).clamp(min=1e-6).unsqueeze(1)
+                    k_sel = (k_min_sel + (k_u4 / 15.0) * k_span_sel).reshape(-1, D)
+                else:
+                    k_unpacked_i8 = unpack_kv_pages_u8_to_int8(k_packed_u8[b, h, sel_pages])
+                    k_sel = (k_unpacked_i8.to(torch.float32) * k_scale[b, h, sel_pages]).reshape(-1, D)
+                v_sel = (v_unpacked_i8.to(torch.float32) * v_scale[b, h, sel_pages]).reshape(-1, D)
 
-            if k_mode == "per_channel":
-                k_u4 = unpack_kv_pages_u8_to_uint4(k_packed_u8[b, h, sel_pages]).to(torch.float32)
-                k_min_sel = k_min[b, h, sel_pages].unsqueeze(1)
-                k_span_sel = (k_max[b, h, sel_pages] - k_min[b, h, sel_pages]).clamp(min=1e-6).unsqueeze(1)
-                k_sel = (k_min_sel + (k_u4 / 15.0) * k_span_sel).reshape(-1, D)
-            else:
-                k_unpacked_i8 = unpack_kv_pages_u8_to_int8(k_packed_u8[b, h, sel_pages])
-                k_sel = (k_unpacked_i8.to(torch.float32) * k_scale[b, h, sel_pages]).reshape(-1, D)
-            v_sel = (v_unpacked_i8.to(torch.float32) * v_scale[b, h, sel_pages]).reshape(-1, D)
-
-            scores = (q_rot[b, h] @ k_sel.T) * scale_factor
-            if is_causal:
+                scores = (q_rot[b, h] @ k_sel.T) * scale_factor
                 k_pos = (sel_pages.unsqueeze(1) * page_size + tok_offs.unsqueeze(0)).reshape(-1)
-                scores = scores.masked_fill(k_pos.unsqueeze(0) > q_pos.unsqueeze(1), float("-inf"))
+                invalid = k_pos.unsqueeze(0) >= orig_seq_len
+                if is_causal:
+                    invalid = invalid | (k_pos.unsqueeze(0) > q_pos.unsqueeze(1))
+                scores = scores.masked_fill(invalid, float("-inf"))
                 probs = torch.nan_to_num(torch.softmax(scores, dim=-1), nan=0.0)
-            else:
-                probs = torch.softmax(scores, dim=-1)
-            out_rot[b, h] = probs @ v_sel
+                out_rot[b, h] = probs @ v_sel
 
     # Rotate V output back from Hadamard domain: V_rot @ H_16^T = V
     out = (out_rot @ h_mat.T).to(torch.bfloat16)
@@ -565,6 +712,18 @@ def main() -> None:
     cos_ch = float(torch.nn.functional.cosine_similarity(out_ch.float().flatten(), out_ro_ref.float().flatten(), dim=0).item())
     assert cos_ch > 0.98 and cos_ch > cos_tok + 0.08, (cos_ch, cos_tok)
     print(f"[10] Channel-outlier K INT4: per_token cos={cos_tok:.4f} -> per_channel cos={cos_ch:.4f} | PASS")
+
+    # [11] Arbitrary unaligned sequence length (S % page_size != 0)
+    q_un = torch.randn((1, 2, 1, 64), dtype=torch.bfloat16)
+    k_un = torch.randn((1, 2, 500, 64), dtype=torch.bfloat16)
+    v_un = torch.randn((1, 2, 500, 64), dtype=torch.bfloat16)
+    k_un[:, :, 120:136, :] = q_un * 4.0
+    kv_un = quantize_kv_pages_int4_hadamard(k_un, v_un, page_size=64, key_quant_mode="per_channel")
+    out_un, _ = lserve_sparse_hadamard_attention(q_un, kv_un, top_k_pages=8, sink_pages=1, local_pages=1, is_causal=True, q_offset=499)
+    out_un_ref = (torch.softmax((q_un.float() @ k_un.float().transpose(-1, -2)) / math.sqrt(64), dim=-1) @ v_un.float()).to(torch.bfloat16)
+    cos_un = float(torch.nn.functional.cosine_similarity(out_un.float().flatten(), out_un_ref.float().flatten(), dim=0).item())
+    assert cos_un > 0.985, f"Unaligned S=500 LServe mismatch: {cos_un}"
+    print(f"[11] Unaligned S=500 LServe KV padding & causal decode (cos={cos_un:.5f}) | PASS")
     print("[+] PASS: LServe unified sparse + 4-bit Hadamard KV attention and salience head profiler verified.")
 
 

@@ -87,7 +87,7 @@ static void run_regime_benchmark(
         512 * 1024
     );
     ArenaAllocator arena(
-        (M * K * 2 + K * N + M * N * 5) * sizeof(float) + scratch_bytes + 1024 * 1024,
+        (M * K * 2 + K * N + M * N * 6) * sizeof(float) + scratch_bytes + 1024 * 1024,
         true,
         MemorySpace::HostPinnedLocked
     );
@@ -101,6 +101,7 @@ static void run_regime_benchmark(
     float* c_w1_sieve_ptr = static_cast<float*>(arena.allocate(M * N * sizeof(float)));
     float* c_w2_ptr = static_cast<float*>(arena.allocate(M * N * sizeof(float)));
     float* c_tmac_ptr = static_cast<float*>(arena.allocate(M * N * sizeof(float)));
+    float* c_tmac_mt_ptr = static_cast<float*>(arena.allocate(M * N * sizeof(float)));
 
     for (size_t m = 0; m < M; ++m) {
         for (size_t k = 0; k < K; ++k) {
@@ -124,6 +125,7 @@ static void run_regime_benchmark(
     TensorView<float> C_w1_sieve(c_w1_sieve_ptr, Shape{static_cast<int64_t>(M), static_cast<int64_t>(N)});
     TensorView<float> C_w2(c_w2_ptr, Shape{static_cast<int64_t>(M), static_cast<int64_t>(N)});
     TensorView<float> C_tmac(c_tmac_ptr, Shape{static_cast<int64_t>(M), static_cast<int64_t>(N)});
+    TensorView<float> C_tmac_mt(c_tmac_mt_ptr, Shape{static_cast<int64_t>(M), static_cast<int64_t>(N)});
 
     const W1GotoBlasPanelSet w1_panels = pack_w1_gotoblas_panels(B);
     const W2GotoBlasPanelSet w2_panels = pack_w2_gotoblas_panels(B);
@@ -162,12 +164,23 @@ static void run_regime_benchmark(
         (void)execute_tmac_lut_w1_gemm(A, tmac_panels, C_tmac, 0.0f, false);
     }, warmup_iters, timed_iters);
 
-    // Verify numerical sanity across all 5 benchmarked outputs
+    // 6. W1 T-MAC Multi-Threaded (panel-sharded across host cores)
+    const double ms_tmac_mt = measure_best_ms([&]() {
+        (void)execute_tmac_lut_w1_gemm_mt(A, tmac_panels, C_tmac_mt, 0, 0.0f);
+    }, warmup_iters, timed_iters);
+
+    // Verify numerical sanity across all 6 benchmarked outputs (and exact MT vs 1T parity)
     UHA_BENCH_VERIFY(std::isfinite(C_fp32(0, 0)) && std::isfinite(C_w1(0, 0)));
     UHA_BENCH_VERIFY(std::isfinite(C_w1_sieve(0, 0)) && std::isfinite(C_w2(0, 0)) && std::isfinite(C_tmac(0, 0)));
     UHA_BENCH_VERIFY(cache_w1_sieve.telemetry().pruning_ratio_percent() >= 49.0);
+    for (size_t m_i = 0; m_i < M; ++m_i) {
+        for (size_t n_i = 0; n_i < N; ++n_i) {
+            UHA_BENCH_VERIFY(C_tmac_mt(static_cast<int64_t>(m_i), static_cast<int64_t>(n_i)) ==
+                             C_tmac(static_cast<int64_t>(m_i), static_cast<int64_t>(n_i)));
+        }
+    }
 
-    const BenchResult rows[5] = {
+    const BenchResult rows[6] = {
         {
             "1. FP32 4x8 GotoBLAS",
             K * N * sizeof(float),
@@ -213,6 +226,15 @@ static void run_regime_benchmark(
             (fp32_io_bytes / (ms_tmac * 1e-3)) / 1e9,
             ms_fp32 / ms_tmac,
         },
+        {
+            "6. W1 T-MAC Multi-Thread",
+            tmac_panels.compressed_bytes(),
+            ms_tmac_mt,
+            (flops / (ms_tmac_mt * 1e-3)) / 1e9,
+            ((act_out_bytes + static_cast<double>(tmac_panels.compressed_bytes())) / (ms_tmac_mt * 1e-3)) / 1e9,
+            (fp32_io_bytes / (ms_tmac_mt * 1e-3)) / 1e9,
+            ms_fp32 / ms_tmac_mt,
+        },
     };
 
     for (const auto& r : rows) {
@@ -249,6 +271,7 @@ int main() {
 
     run_regime_benchmark("Regime A: Small-Batch Decode (M=4)", 4, 1024, 1024, 2, 5, blis);
     run_regime_benchmark("Regime B: Batched Prefill (M=64)", 64, 1024, 1024, 1, 3, blis);
+    run_regime_benchmark("Regime C: 7B-Scale CPU Decode (M=4, K=N=4096)", 4, 4096, 4096, 1, 3, blis);
 
     std::printf("[+] PASS: Empirical Host CPU GFLOPS & Bandwidth Benchmark Suite completed.\n");
     return 0;

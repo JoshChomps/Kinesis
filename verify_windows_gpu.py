@@ -424,7 +424,8 @@ def main() -> int:
     )
     ns_eng = LayerWise8BitGaLoreEngine(
         ns_model, rank=64, update_proj_gap=2, lr=8e-3, proj_bits=4,
-        lazy_subspace=True, subspace_iters=2, reproject_moments=True, refresh_v_fill=True, pin_memory=True,
+        lazy_subspace=True, subspace_iters=2, reproject_moments=True, refresh_v_fill=True,
+        pin_memory=True, offload_mode="async_dma",
     )
     x_ns = torch.randn((17, 512), device=dev, dtype=torch.bfloat16)
     y_ns = torch.randn((17, 512), device=dev, dtype=torch.bfloat16)
@@ -454,7 +455,8 @@ def main() -> int:
     z_layer = FusedQATG128Linear(256, 128, clip_mult=2.5, device=dev, master_dtype=torch.bfloat16)
     z_eng = LayerWise8BitGaLoreEngine(
         z_layer, rank=1, update_proj_gap=1, lr=1e-3, proj_bits=4,
-        subspace_iters=2, reproject_moments=True, refresh_v_fill=True, pin_memory=True,
+        subspace_iters=2, reproject_moments=True, refresh_v_fill=True,
+        pin_memory=True, offload_mode="async_dma",
     )
     x_z0 = torch.zeros((8, 256), device=dev, dtype=torch.bfloat16)
     for _ in range(2):
