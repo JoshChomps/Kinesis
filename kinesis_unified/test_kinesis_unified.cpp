@@ -595,8 +595,66 @@ int main() {
         UHA_VERIFY(m0 == 2u && m1 == 0u && m2 == 1u && m3 == 2u && m4 == 0u && m5 == 1u);
         std::printf("[10] Non-finite sieve and packer inputs (docs/12 4.21):\n");
         std::printf("    tau sieve with one Inf: pruned %zu tiles, finite-row diffs %zu | NaN-scale group kept under eps budget: "
-                    "NaN pattern diffs %zu | W2 codes +Inf/-Inf/NaN = %u/%u/%u (want 2/0/1) -> PASS\n",
+                    "NaN pattern diffs %zu | W2 codes +Inf/-Inf/NaN = %u/%u/%u (want 2/0/1) -> PASS\n\n",
                     tau_pruned, tau_diff, nan_pattern_diff, c_pos, c_neg, c_nan);
+    }
+
+    // 11. OS NUMA Topology Discovery & Generation-Tagged PinnedDmaExportRegistry
+    {
+        const NumaTopologyInfo numa = VirtualMemory::query_numa_topology();
+        UHA_VERIFY(numa.node_count >= 1U && numa.current_node < numa.node_count);
+
+        PinnedDmaExportRegistry dma_reg;
+        DmaTransferDescriptor d_bad{};
+        // Reject unaligned (< 64 KiB) address
+        UHA_VERIFY(!dma_reg.export_region(0x10001000ULL, 65536ULL, 47U,
+                                          DmaCoherencyDomain::Bar1P2pAperture, numa.current_node, d_bad));
+        // Reject address exceeding 32-bit DMA mask, but accept same high PA under 47-bit mask (#25/#63)
+        const uint64_t high_pa = 1ULL << 40; // 1 TiB boundary (> 32-bit, < 47-bit)
+        UHA_VERIFY(!dma_reg.export_region(high_pa, 2ULL << 20, 32U,
+                                          DmaCoherencyDomain::NonCoherentPcieArm64, numa.current_node, d_bad));
+
+        DmaTransferDescriptor d_ok{};
+        UHA_VERIFY(dma_reg.export_region(high_pa, 2ULL << 20, 47U,
+                                         DmaCoherencyDomain::NonCoherentPcieArm64, numa.current_node, d_ok));
+        UHA_VERIFY(d_ok.slot_index == 0U && d_ok.generation == 1ULL && dma_reg.active_exports() == 1U);
+        UHA_VERIFY(dma_reg.sync_for_device(d_ok) && d_ok.sync_state == 1U);
+        UHA_VERIFY(dma_reg.sync_for_cpu(d_ok) && d_ok.sync_state == 2U);
+
+        // Release and verify double-free + stale-generation rejection after slot reuse (#142)
+        UHA_VERIFY(dma_reg.release(d_ok));
+        UHA_VERIFY(dma_reg.active_exports() == 0U);
+        UHA_VERIFY(!dma_reg.release(d_ok));
+        UHA_VERIFY(!dma_reg.sync_for_device(d_ok));
+
+        DmaTransferDescriptor d_reused{};
+        UHA_VERIFY(dma_reg.export_region(high_pa + (4ULL << 20), 2ULL << 20, 47U,
+                                         DmaCoherencyDomain::Bar1P2pAperture, numa.current_node, d_reused));
+        UHA_VERIFY(d_reused.slot_index == 0U && d_reused.generation == 2ULL);
+        UHA_VERIFY(!dma_reg.release(d_ok)); // Old handle must not free slot 0's new generation
+        UHA_VERIFY(dma_reg.active_exports() == 1U);
+        UHA_VERIFY(dma_reg.release(d_reused));
+
+        // Slot-exhaustion boundary test across all kMaxSlots (32) entries
+        std::array<DmaTransferDescriptor, PinnedDmaExportRegistry::kMaxSlots> full_descs{};
+        for (size_t i = 0; i < PinnedDmaExportRegistry::kMaxSlots; ++i) {
+            UHA_VERIFY(dma_reg.export_region(high_pa + (i * (1ULL << 20)), 65536ULL, 47U,
+                                             DmaCoherencyDomain::Bar1P2pAperture, numa.current_node, full_descs[i]));
+        }
+        UHA_VERIFY(dma_reg.active_exports() == PinnedDmaExportRegistry::kMaxSlots);
+        UHA_VERIFY(!dma_reg.export_region(high_pa + (64ULL << 20), 65536ULL, 47U,
+                                          DmaCoherencyDomain::Bar1P2pAperture, numa.current_node, d_bad));
+        UHA_VERIFY(dma_reg.release(full_descs[5]));
+        UHA_VERIFY(dma_reg.export_region(high_pa + (64ULL << 20), 65536ULL, 47U,
+                                          DmaCoherencyDomain::Bar1P2pAperture, numa.current_node, full_descs[5]));
+        for (size_t i = 0; i < PinnedDmaExportRegistry::kMaxSlots; ++i) {
+            UHA_VERIFY(dma_reg.release(full_descs[i]));
+        }
+        UHA_VERIFY(dma_reg.active_exports() == 0U);
+
+        std::printf("[11] OS NUMA Topology & Generation-Tagged PinnedDmaExportRegistry (47-bit Mask & UAF Guard):\n");
+        std::printf("    NUMA Nodes = %u (Current = %u, Queried = %d) | 47-bit High-PA, Stale-Gen & 32-Slot Cap -> PASS\n",
+                    numa.node_count, numa.current_node, numa.os_queried ? 1 : 0);
     }
 
     return 0;

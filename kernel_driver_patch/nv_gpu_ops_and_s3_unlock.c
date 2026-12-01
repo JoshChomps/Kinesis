@@ -76,6 +76,7 @@ typedef struct {
     NvU64  bar1VirtOffset;
     NvU64  lastUseTick;
     NvU32  refCount;   // live P2P mappings using this BAR1 range; a slot with refCount > 0 is never reclaimed
+    NvU64  generation; // monotonic epoch preventing stale/raced handle teardown (nvdriver #118/#126/#142)
 } DynBar1CacheEntry;
 
 typedef struct {
@@ -85,7 +86,15 @@ typedef struct {
     NvU64  nextDynBar1Offset;
     NvU64  accessTick;
     DynBar1CacheEntry lruSlots[NV_DYN_BAR1_LRU_SLOTS];
+    NvU64  nextGeneration;
 } KernelBus;
+
+typedef struct {
+    NvBool isDynamic;
+    NvU32  slotIdx;
+    NvU64  generation;
+    NvU64  fbPhysOffset;
+} DynBar1MappingHandle;
 
 typedef struct OBJGPU {
     NvU32     gpuId;
@@ -330,12 +339,17 @@ static inline NV_STATUS kbusMapFbAperture_HAL(
         return NV_ERR_INSUFFICIENT_RESOURCES;
     }
 
+    pKernelBus->nextGeneration++;
+    if (pKernelBus->nextGeneration == 0ULL) {
+        pKernelBus->nextGeneration = 1ULL;
+    }
     pKernelBus->lruSlots[slotIdx].valid = NV_TRUE;
     pKernelBus->lruSlots[slotIdx].fbPhysOffset = physTarget;
     pKernelBus->lruSlots[slotIdx].size = reqSize;
     pKernelBus->lruSlots[slotIdx].bar1VirtOffset = chosenVirtOffset;
     pKernelBus->lruSlots[slotIdx].lastUseTick = pKernelBus->accessTick;
     pKernelBus->lruSlots[slotIdx].refCount = 1;
+    pKernelBus->lruSlots[slotIdx].generation = pKernelBus->nextGeneration;
 
     *pBar1VirtOffset = chosenVirtOffset;
     return NV_OK;
@@ -504,6 +518,75 @@ NV_STATUS nvGpuOpsDestroyExternalAllocPtes_Unified(
         return NV_OK;
     }
     return kbusUnmapFbAperture_HAL(pRemoteGpu, pRemoteBus, pMemDesc, offset);
+}
+
+// Generation-tagged external alloc builder & safe teardown (defends against async CE-timeout /
+// double-unlink UAF races modeled in nvdriver issues #118, #126, and #142).
+NV_STATUS nvGpuOpsBuildExternalAllocPtesWithHandle(
+    OBJGPU *pMappingGpu,
+    OBJGPU *pRemoteGpu,
+    MEMORY_DESCRIPTOR *pMemDesc,
+    NvU64 offset,
+    NvU64 size,
+    NvU32 mappingPageSize,
+    NvU64 *physicalAddresses,
+    NvU32 *pAperture,
+    DynBar1MappingHandle *outHandle
+) {
+    if (!outHandle) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    memset(outHandle, 0, sizeof(*outHandle));
+    NV_STATUS st = nvGpuOpsBuildExternalAllocPtes_Unified(
+        pMappingGpu, pRemoteGpu, pMemDesc, offset, size, mappingPageSize, physicalAddresses, pAperture
+    );
+    if (st != NV_OK) {
+        return st;
+    }
+    KernelBus *pRemoteBus = GPU_GET_KERNEL_BUS(pRemoteGpu);
+    if (kbusIsStaticBar1Enabled_HAL(pRemoteGpu, pRemoteBus)) {
+        outHandle->isDynamic = NV_FALSE;
+        return NV_OK;
+    }
+    const NvU64 physTarget = memdescGetPhysAddr(pMemDesc, AT_GPU, offset);
+    for (NvU32 i = 0; i < NV_DYN_BAR1_LRU_SLOTS; ++i) {
+        if (pRemoteBus->lruSlots[i].valid &&
+            pRemoteBus->lruSlots[i].fbPhysOffset == physTarget &&
+            pRemoteBus->lruSlots[i].size == size) {
+            outHandle->isDynamic = NV_TRUE;
+            outHandle->slotIdx = i;
+            outHandle->generation = pRemoteBus->lruSlots[i].generation;
+            outHandle->fbPhysOffset = physTarget;
+            return NV_OK;
+        }
+    }
+    return NV_ERR_INVALID_ARGUMENT;
+}
+
+NV_STATUS nvGpuOpsDestroyExternalAllocPtesByHandle(
+    OBJGPU *pRemoteGpu,
+    const DynBar1MappingHandle *handle
+) {
+    if (!pRemoteGpu || !handle) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    if (!handle->isDynamic) {
+        return NV_OK;
+    }
+    if (handle->slotIdx >= NV_DYN_BAR1_LRU_SLOTS || handle->generation == 0ULL) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    KernelBus *pRemoteBus = GPU_GET_KERNEL_BUS(pRemoteGpu);
+    DynBar1CacheEntry *slot = &pRemoteBus->lruSlots[handle->slotIdx];
+    if (!slot->valid ||
+        slot->refCount == 0U ||
+        slot->generation != handle->generation ||
+        slot->fbPhysOffset != handle->fbPhysOffset) {
+        // Stale or already-reclaimed handle: refuse rather than decrementing a newer mapping's refCount
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    slot->refCount--;
+    return NV_OK;
 }
 
 // ==============================================================================
@@ -700,6 +783,284 @@ static int nv_vbios_rollback_to_stock(VbiosStateController* ctrl, NvBool use_dua
     return 0;
 }
 
+// ==============================================================================
+// 4. Resizable BAR1 Step-Down, 47-Bit DMA Mask, dma-buf / P2PDMA BAR1 Export
+//    (Patterns modeled after Linux PCI adapters & nvdriver issue defenses)
+// ==============================================================================
+
+#define PCI_COMMAND_MEMORY_BIT  0x0002U
+#define NV_DMABUF_PAGE_SIZE     4096ULL
+#define NV_P2P_PAGE_SIZE_64K    65536ULL
+#define NV_P2P_MAX_PAGES        1024U
+#define NV_P2P_CAP_READ         0x01U
+#define NV_P2P_CAP_WRITE        0x02U
+#define NV_P2P_CAP_PCI          0x04U
+#define NV_P2P_CAP_BAR1         0x40U
+
+typedef struct {
+    uint32_t cap_size_mask;         // Bit k corresponds to order k (1 << k MiB)
+    uint32_t current_order;         // Current active BAR1 size order
+    uint32_t host_window_max_order; // Largest order that fits upstream PCIe bridge window
+    uint16_t pci_cmd;               // Mirrors PCI_COMMAND register
+    NvBool   bar1_unset;
+    NvBool   bar3_unset;
+    int      resize_attempts;
+} pci_rebar_state;
+
+static int highest_set_bit_u32(uint32_t mask) {
+    if (mask == 0U) return -1;
+    int bit = 31;
+    while (bit > 0 && ((mask >> (uint32_t)bit) & 1U) == 0U) {
+        bit--;
+    }
+    return bit;
+}
+
+// Automatically steps down from largest supported ReBAR order on -ENOSPC and rolls
+// back cleanly to old_order if bridge resource assignment leaves BAR1/BAR3 unset.
+static NV_STATUS nv_pci_try_resize_bar1(
+    pci_rebar_state* st,
+    NvBool force_assignment_fail,
+    uint32_t* out_final_order
+) {
+    if (!st || !out_final_order || st->cap_size_mask == 0U) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t old_order = st->current_order;
+    const uint16_t saved_cmd = st->pci_cmd;
+    uint32_t sizes = st->cap_size_mask;
+    int top = highest_set_bit_u32(sizes);
+    if (top < 0) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    // Clear PCI_COMMAND_MEMORY decode while resizing BAR apertures
+    st->pci_cmd = (uint16_t)(st->pci_cmd & ~PCI_COMMAND_MEMORY_BIT);
+    uint32_t requested = (uint32_t)top;
+    NvBool sized = NV_FALSE;
+
+    for (;;) {
+        st->resize_attempts++;
+        if (requested <= st->host_window_max_order) {
+            st->current_order = requested;
+            sized = NV_TRUE;
+            break;
+        }
+        // Simulate -ENOSPC: clear requested order bit and step down to next supported size
+        if (requested > old_order) {
+            sizes &= ~(1U << requested);
+            if (sizes == 0U) {
+                break;
+            }
+            top = highest_set_bit_u32(sizes);
+            if (top < 0) {
+                break;
+            }
+            requested = (uint32_t)top;
+            continue;
+        }
+        break;
+    }
+
+    if (!sized || force_assignment_fail) {
+        st->bar1_unset = force_assignment_fail;
+        st->bar3_unset = force_assignment_fail;
+        st->current_order = old_order;
+        st->pci_cmd = saved_cmd;
+        *out_final_order = st->current_order;
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+    }
+
+    st->bar1_unset = NV_FALSE;
+    st->bar3_unset = NV_FALSE;
+    st->pci_cmd = saved_cmd;
+    *out_final_order = st->current_order;
+    return NV_OK;
+}
+
+typedef struct {
+    uint32_t dma_bits;
+    uint32_t dma_users;
+    NvBool   device_removed;
+} PciDmaMaskState;
+
+// Negotiates streaming/coherent PCIe DMA mask (e.g. 32 -> 47 bits for >128 GiB host RAM;
+// addresses issues #25 and #63) while refusing changes while DMA mappings are active.
+static NV_STATUS nv_pci_negotiate_dma_mask(PciDmaMaskState* st, uint32_t target_bits) {
+    if (!st || target_bits < 32U || target_bits > 64U) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    if (st->device_removed) {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    if (st->dma_users > 0U && target_bits != st->dma_bits) {
+        return NV_ERR_INSUFFICIENT_RESOURCES; // -EBUSY while mappings hold active DMA windows
+    }
+    st->dma_bits = target_bits;
+    return NV_OK;
+}
+
+typedef struct {
+    NvU64 bar1_bus_addr;
+    NvU64 size;
+    NvU32 sg_dma_len;
+    NvBool exported;
+} Bar1DmaBufExport;
+
+typedef struct {
+    NvU32  version;
+    NvU32  page_size;
+    NvU32  entries;
+    NvBool active;
+    NvU64  phys_addrs[NV_P2P_MAX_PAGES];
+} Bar1P2pPageTable;
+
+static NV_STATUS nv_dmabuf_export_bar1(
+    const KernelBus* kbus,
+    NvU64 bar1_offset,
+    NvU64 size,
+    Bar1DmaBufExport* out
+) {
+    if (!kbus || !out || size == 0ULL) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    if ((bar1_offset & (NV_DMABUF_PAGE_SIZE - 1ULL)) != 0ULL ||
+        (size & (NV_DMABUF_PAGE_SIZE - 1ULL)) != 0ULL) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    if (kbus->bar1PhysBase == 0ULL ||
+        bar1_offset >= kbus->bar1ApertureSize ||
+        size > (kbus->bar1ApertureSize - bar1_offset)) {
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+    }
+    // Linux scatterlist sg_dma_len is unsigned 32-bit (-E2BIG if size > U32_MAX)
+    if (size > 0xFFFFFFFFULL) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    out->bar1_bus_addr = kbus->bar1PhysBase + bar1_offset;
+    out->size = size;
+    out->sg_dma_len = (NvU32)size;
+    out->exported = NV_TRUE;
+    return NV_OK;
+}
+
+static NV_STATUS nv_p2p_get_bar1_pages_64k(
+    const KernelBus* kbus,
+    NvU64 bar1_offset,
+    NvU64 length,
+    Bar1P2pPageTable* out
+) {
+    if (!kbus || !out || length == 0ULL) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    if ((bar1_offset & (NV_P2P_PAGE_SIZE_64K - 1ULL)) != 0ULL ||
+        (length & (NV_P2P_PAGE_SIZE_64K - 1ULL)) != 0ULL) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    if (kbus->bar1PhysBase == 0ULL ||
+        bar1_offset >= kbus->bar1ApertureSize ||
+        length > (kbus->bar1ApertureSize - bar1_offset)) {
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+    }
+    NvU64 count = length / NV_P2P_PAGE_SIZE_64K;
+    if (count == 0ULL || count > NV_P2P_MAX_PAGES) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    memset(out, 0, sizeof(*out));
+    out->version = 0x00010000U;
+    out->page_size = (NvU32)NV_P2P_PAGE_SIZE_64K;
+    out->entries = (NvU32)count;
+    for (NvU64 i = 0; i < count; ++i) {
+        out->phys_addrs[i] = kbus->bar1PhysBase + bar1_offset + (i * NV_P2P_PAGE_SIZE_64K);
+    }
+    out->active = NV_TRUE;
+    return NV_OK;
+}
+
+static NV_STATUS nv_p2p_put_bar1_pages_64k(Bar1P2pPageTable* pt) {
+    if (!pt || !pt->active) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    pt->active = NV_FALSE;
+    pt->entries = 0U;
+    return NV_OK;
+}
+
+// ==============================================================================
+// 5. Pre-GSP Level-0 PLM Probe vs. Falcon HS Escalation & Mixed-Gen P2P Caps
+// ==============================================================================
+
+#define NV_PMC_BOOT42_ARCH_ADA      0x19U
+#define NV_PMC_BOOT42_ARCH_AMPERE   0x17U
+#define NV_PMC_BOOT42_ARCH_VOLTA    0x14U
+#define NV_PMC_BOOT42_ARCH_BKWL2    0x1BU
+#define PLM_WRITE_LEVEL0_ENABLE     (1U << 4)
+
+static inline NvBool nv_is_bad_pri_read(uint32_t v) {
+    return (v == 0xFFFFFFFFU) || ((v & 0xFFF00000U) == 0xBAD00000U);
+}
+
+// Compares Level-0 BAR0 MMIO write probe (nvdriver ada_tensor_unlock.rs pattern, which hits
+// PlmLocked once VBIOS FWSEC locks FEAT_PLM) against Level-3 SEC2 Falcon HS elevation.
+static NV_STATUS nv_ada_probe_and_unlock_speed_select(
+    struct pci_dev* pdev,
+    uint32_t pmc_boot_42,
+    NvBool allow_falcon_hs
+) {
+    if (!pdev || nv_is_bad_pri_read(pmc_boot_42)) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    uint32_t arch = (pmc_boot_42 >> 24) & 0x3FU;
+    if (arch != NV_PMC_BOOT42_ARCH_ADA && arch != NV_PMC_BOOT42_ARCH_AMPERE) {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    uint32_t plm = pdev->feat_plm_reg;
+    if (nv_is_bad_pri_read(plm)) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    if ((plm & PLM_WRITE_LEVEL0_ENABLE) != 0U) {
+        // Pre-FWSEC window: CPU Level-0 write permitted directly
+        pdev->ss0_reg = GU_SS0_FULL_RATE_UNLOCK;
+        pdev->ss1_reg = GU_SS1_FULL_RATE_UNLOCK;
+        pdev->feat_readout1_reg = (GU_SS0_FULL_RATE_UNLOCK & 0x77777777U) | pdev->fuse_hard_lock_mask;
+        return NV_OK;
+    }
+    // Retail post-FWSEC hardware: FEAT_PLM is Level-3 locked, so Level-0 writes fail without HS
+    if (!allow_falcon_hs) {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    return (gpu_unlock_execute_falcon_payload(pdev, GU_SS0_FULL_RATE_UNLOCK, GU_SS1_FULL_RATE_UNLOCK) == 0)
+        ? NV_OK
+        : NV_ERR_NOT_SUPPORTED;
+}
+
+// Evaluates heterogeneous multi-generation P2P caps (e.g. Pre-GSP Volta GV100 + GSP-RM
+// Blackwell GB203 / Ada AD102; addresses nvdriver issue #132) over SYS_NONCOH BAR1.
+static NV_STATUS nv_p2p_evaluate_hetero_pair(
+    OBJGPU* gpu_a,
+    uint32_t arch_a,
+    OBJGPU* gpu_b,
+    uint32_t arch_b,
+    NvU32* out_aperture,
+    NvU32* out_caps
+) {
+    if (!gpu_a || !gpu_b || !out_aperture || !out_caps) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    if (arch_a < 0x11U || arch_b < 0x11U) {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    if (!kbusIsPcieBar1P2PMappingSupported_Unified(
+            gpu_a, GPU_GET_KERNEL_BUS(gpu_a),
+            gpu_b, GPU_GET_KERNEL_BUS(gpu_b))) {
+        *out_caps = 0U;
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    *out_aperture = GMMU_APERTURE_SYS_NONCOH;
+    *out_caps = (NV_P2P_CAP_READ | NV_P2P_CAP_WRITE | NV_P2P_CAP_PCI | NV_P2P_CAP_BAR1);
+    return NV_OK;
+}
+
 #ifdef STANDALONE_VERIFY
 int main(void) {
     printf("================================================================================\n");
@@ -712,8 +1073,8 @@ int main(void) {
     NvU32 aperture = GMMU_APERTURE_PEER;
 
     // 1. Test Standard 24GB Card (BAR1 = 32GB >= FB = 24GB -> Static BAR1 Identity Mapping)
-    OBJGPU gpu0 = {0, 24 * GB, {NV_TRUE, 0x4000000000ULL, 32 * GB, 0, 0, {{0}}}, 0, 0, 0, NV_FALSE};
-    OBJGPU gpu1_24g = {1, 24 * GB, {NV_TRUE, 0x6000000000ULL, 32 * GB, 0, 0, {{0}}}, 0, 0, 0, NV_FALSE};
+    OBJGPU gpu0 = {0, 24 * GB, {NV_TRUE, 0x4000000000ULL, 32 * GB, 0, 0, {{0}}, 0}, 0, 0, 0, NV_FALSE};
+    OBJGPU gpu1_24g = {1, 24 * GB, {NV_TRUE, 0x6000000000ULL, 32 * GB, 0, 0, {{0}}, 0}, 0, 0, 0, NV_FALSE};
     MEMORY_DESCRIPTOR alloc_24g = {&gpu1_24g, 24 * GB, 18 * GB}; // Allocation at +18GB in FB
 
     NV_STATUS st1 = nvGpuOpsBuildExternalAllocPtes_Unified(
@@ -750,7 +1111,7 @@ int main(void) {
     }
 
     // 2. Test Modded 48GB RTX 4090 (BAR1 = 32GB < FB = 48GB -> Dynamic BAR1 Indirection)
-    OBJGPU gpu1_48g = {2, 48 * GB, {NV_FALSE, 0x8000000000ULL, 32 * GB, 0x10000000ULL, 0, {{0}}}, 0, 0, 0, NV_FALSE};
+    OBJGPU gpu1_48g = {2, 48 * GB, {NV_FALSE, 0x8000000000ULL, 32 * GB, 0x10000000ULL, 0, {{0}}, 0}, 0, 0, 0, NV_FALSE};
     // High-memory allocation at +40GB in FB (above the 32GB static BAR1 ceiling!)
     MEMORY_DESCRIPTOR alloc_48g = {&gpu0, 48 * GB, 40 * GB};
 
@@ -770,7 +1131,7 @@ int main(void) {
     // 2b. Dynamic BAR1 lifetime: live mappings are never aliased, VA is reclaimed only after release
     {
         const NvU64 MB = 1ULL << 20;
-        OBJGPU small = {3, 48 * GB, {NV_FALSE, 0x9000000000ULL, 64 * MB, 0, 0, {{0}}}, 0, 0, 0, NV_FALSE};
+        OBJGPU small = {3, 48 * GB, {NV_FALSE, 0x9000000000ULL, 64 * MB, 0, 0, {{0}}, 0}, 0, 0, 0, NV_FALSE};
         NvU64 live_off[8];
         MEMORY_DESCRIPTOR descs[8];
         NvU64 pte1[4];
@@ -797,7 +1158,7 @@ int main(void) {
 
         // 2b-2. Audit Check 11 physical-overlap regression (docs/12 4.20): a cold (refCount == 0) exact-match slot
         // must NOT be revived if a smaller sub-range of its physical FB interval is currently live in another slot.
-        OBJGPU ov = {4, 48 * GB, {NV_FALSE, 0x9200000000ULL, 64 * MB, 0, 0, {{0}}}, 0, 0, 0, NV_FALSE};
+        OBJGPU ov = {4, 48 * GB, {NV_FALSE, 0x9200000000ULL, 64 * MB, 0, 0, {{0}}, 0}, 0, 0, 0, NV_FALSE};
         MEMORY_DESCRIPTOR d_33g = {&ov, 48 * GB, 33 * GB};
         assert(nvGpuOpsBuildExternalAllocPtes_Unified(&gpu0, &ov, &d_33g, 0, 16 * MB, 8 * MB, pte1, &ap) == NV_OK);
         assert(nvGpuOpsDestroyExternalAllocPtes_Unified(&ov, &d_33g, 0) == NV_OK); // slot 0 now cold [33 GB, +16 MB)
@@ -810,7 +1171,7 @@ int main(void) {
         // 2b-3. Audit Check 11 & Caveat 2.1 closure: mixed-size BAR1 churn (8 MB, 16 MB, 32 MB) over 200 steps on a
         // 64 MB aperture with 2 simultaneously live pinned mappings, exercising first-fit coalescing VA gap
         // reclamation and checking pairwise VA + physical disjointness across all valid slots at every step.
-        OBJGPU mix = {5, 48 * GB, {NV_FALSE, 0x9400000000ULL, 64 * MB, 0, 0, {{0}}}, 0, 0, 0, NV_FALSE};
+        OBJGPU mix = {5, 48 * GB, {NV_FALSE, 0x9400000000ULL, 64 * MB, 0, 0, {{0}}, 0}, 0, 0, 0, NV_FALSE};
         MEMORY_DESCRIPTOR mdesc = {&mix, 48 * GB, 33 * GB};
         NvU64 pinned_off[2] = {0, 0};
         NvBool pinned_live[2] = {NV_FALSE, NV_FALSE};
@@ -957,8 +1318,126 @@ int main(void) {
     assert(vbios_ctrl.active_power_limit_mw == 350000U);
     assert(vbios_ctrl.active_bios_switch_slot == 1);
     printf("[6] VBIOS Rollback to Factory Basic Stock:\n");
-    printf("    Restored PCI ID = 0x%04X, Power Limit = %u mW, BIOS Slot = %u -> PASS\n",
+    printf("    Restored PCI ID = 0x%04X, Power Limit = %u mW, BIOS Slot = %u -> PASS\n\n",
            vbios_ctrl.active_pci_device_id, vbios_ctrl.active_power_limit_mw, vbios_ctrl.active_bios_switch_slot);
+
+    // 7. Generation-Tagged Dynamic BAR1 Handle Safety (#118/#126/#142 UAF/double-unlink guard)
+    {
+        const NvU64 MB = 1ULL << 20;
+        OBJGPU gen_gpu = {6, 48 * GB, {NV_FALSE, 0x9600000000ULL, 64 * MB, 0, 0, {{0}}, 0}, 0, 0, 0, NV_FALSE};
+        MEMORY_DESCRIPTOR md_fill[4];
+        MEMORY_DESCRIPTOR md_b = {&gen_gpu, 48 * GB, 38 * GB};
+        NvU64 ptes_g[2];
+        NvU32 ap_g = 0;
+        DynBar1MappingHandle h_fill[4];
+        DynBar1MappingHandle h_stale = {0};
+        DynBar1MappingHandle h_live = {0};
+
+        // Fill all 64 MB (4 x 16 MB) so next allocation must reclaim the freed exactVictim slot
+        for (int i = 0; i < 4; ++i) {
+            md_fill[i] = (MEMORY_DESCRIPTOR){&gen_gpu, 48 * GB, (NvU64)(33 + i) * GB};
+            assert(nvGpuOpsBuildExternalAllocPtesWithHandle(&gpu0, &gen_gpu, &md_fill[i], 0, 16 * MB, 8 * MB, ptes_g, &ap_g, &h_fill[i]) == NV_OK);
+        }
+        h_stale = h_fill[1];
+        assert(h_stale.isDynamic && h_stale.generation == 2ULL);
+        assert(nvGpuOpsDestroyExternalAllocPtesByHandle(&gen_gpu, &h_stale) == NV_OK);
+        // Double teardown with same generation handle must be rejected
+        assert(nvGpuOpsDestroyExternalAllocPtesByHandle(&gen_gpu, &h_stale) == NV_ERR_INVALID_ARGUMENT);
+        // Reuse the freed exactVictim slot (slotIdx == 1) with a new mapping (generation bumps to 5)
+        assert(nvGpuOpsBuildExternalAllocPtesWithHandle(&gpu0, &gen_gpu, &md_b, 0, 16 * MB, 8 * MB, ptes_g, &ap_g, &h_live) == NV_OK);
+        assert(h_live.slotIdx == h_stale.slotIdx && h_live.generation > h_stale.generation);
+        // Old h_stale must NOT decrement h_live's refCount!
+        assert(nvGpuOpsDestroyExternalAllocPtesByHandle(&gen_gpu, &h_stale) == NV_ERR_INVALID_ARGUMENT);
+        assert(gen_gpu.kbus.lruSlots[h_live.slotIdx].refCount == 1U);
+        assert(nvGpuOpsDestroyExternalAllocPtesByHandle(&gen_gpu, &h_live) == NV_OK);
+        assert(nvGpuOpsDestroyExternalAllocPtesByHandle(&gen_gpu, &h_fill[0]) == NV_OK);
+        assert(nvGpuOpsDestroyExternalAllocPtesByHandle(&gen_gpu, &h_fill[2]) == NV_OK);
+        assert(nvGpuOpsDestroyExternalAllocPtesByHandle(&gen_gpu, &h_fill[3]) == NV_OK);
+        printf("[7] Generation-Tagged Dynamic BAR1 Handle Safety (#118/#126/#142 UAF Guard):\n");
+        printf("    Stale Gen=%llu rejected on reused Slot=%u (Live Gen=%llu refCount preserved) -> PASS\n\n",
+               (unsigned long long)h_stale.generation, h_live.slotIdx, (unsigned long long)h_live.generation);
+    }
+
+    // 8. Resizable BAR1 Step-Down on -ENOSPC & Assignment-Failure Rollback
+    {
+        // Card supports orders 8..15 (256 MiB..32 GiB); bridge window fits up to order 12 (4 GiB)
+        pci_rebar_state rb = {
+            (1U << 8) | (1U << 10) | (1U << 12) | (1U << 14) | (1U << 15),
+            8U, 12U, 0x0007U, NV_FALSE, NV_FALSE, 0
+        };
+        uint32_t final_order = 0U;
+        assert(nv_pci_try_resize_bar1(&rb, NV_FALSE, &final_order) == NV_OK);
+        assert(final_order == 12U);
+        assert(rb.resize_attempts == 3); // 15 (-ENOSPC) -> 14 (-ENOSPC) -> 12 (OK)
+        assert((rb.pci_cmd & PCI_COMMAND_MEMORY_BIT) != 0U);
+
+        // Assignment failure must roll back cleanly to old_order
+        pci_rebar_state rb_fail = {
+            (1U << 8) | (1U << 12) | (1U << 15),
+            8U, 12U, 0x0007U, NV_FALSE, NV_FALSE, 0
+        };
+        assert(nv_pci_try_resize_bar1(&rb_fail, NV_TRUE, &final_order) == NV_ERR_INSUFFICIENT_RESOURCES);
+        assert(final_order == 8U && rb_fail.bar1_unset && rb_fail.bar3_unset);
+        assert((rb_fail.pci_cmd & PCI_COMMAND_MEMORY_BIT) != 0U);
+        printf("[8] Resizable BAR1 Step-Down (-ENOSPC -> Order %u) & Unset-BAR Rollback -> PASS\n\n", 12U);
+    }
+
+    // 9. 47-Bit Streaming DMA Mask Widening & Active-Mapping Lock (#25/#63)
+    {
+        PciDmaMaskState dm = {32U, 0U, NV_FALSE};
+        assert(nv_pci_negotiate_dma_mask(&dm, 31U) == NV_ERR_INVALID_ARGUMENT);
+        assert(nv_pci_negotiate_dma_mask(&dm, 65U) == NV_ERR_INVALID_ARGUMENT);
+        assert(nv_pci_negotiate_dma_mask(&dm, 47U) == NV_OK);
+        assert(dm.dma_bits == 47U);
+        dm.dma_users = 2U;
+        assert(nv_pci_negotiate_dma_mask(&dm, 32U) == NV_ERR_INSUFFICIENT_RESOURCES); // -EBUSY while active
+        assert(nv_pci_negotiate_dma_mask(&dm, 47U) == NV_OK); // same width permitted
+        dm.device_removed = NV_TRUE;
+        assert(nv_pci_negotiate_dma_mask(&dm, 47U) == NV_ERR_NOT_SUPPORTED);
+        printf("[9] 47-Bit Streaming DMA Mask Widening & Active-User EBUSY Guard (#25/#63) -> PASS\n\n");
+    }
+
+    // 10. Native Linux dma-buf + 64 KiB P2PDMA BAR1 Export & Boundary Checks
+    {
+        Bar1DmaBufExport exp_ok = {0};
+        Bar1DmaBufExport exp_bad = {0};
+        Bar1P2pPageTable pt = {0};
+
+        assert(nv_dmabuf_export_bar1(&gpu1_24g.kbus, 4096ULL, 1024ULL * 1024ULL, &exp_ok) == NV_OK);
+        assert(exp_ok.exported && exp_ok.bar1_bus_addr == 0x6000000000ULL + 4096ULL);
+        // Reject unaligned offset and > U32_MAX scatterlist size (-E2BIG)
+        assert(nv_dmabuf_export_bar1(&gpu1_24g.kbus, 128ULL, 4096ULL, &exp_bad) == NV_ERR_INVALID_ARGUMENT);
+        assert(nv_dmabuf_export_bar1(&gpu1_24g.kbus, 0ULL, (4ULL * GB) + 4096ULL, &exp_bad) == NV_ERR_INVALID_ARGUMENT);
+
+        // 64 KiB P2PDMA page table (16 pages = 1 MiB) + double-put rejection
+        assert(nv_p2p_get_bar1_pages_64k(&gpu1_24g.kbus, 65536ULL, 16ULL * 65536ULL, &pt) == NV_OK);
+        assert(pt.active && pt.entries == 16U && pt.phys_addrs[1] == 0x6000000000ULL + 2ULL * 65536ULL);
+        assert(nv_p2p_get_bar1_pages_64k(&gpu1_24g.kbus, 1024ULL, 65536ULL, &pt) == NV_ERR_INVALID_ARGUMENT);
+        assert(nv_p2p_put_bar1_pages_64k(&pt) == NV_OK);
+        assert(nv_p2p_put_bar1_pages_64k(&pt) == NV_ERR_INVALID_ARGUMENT);
+        printf("[10] Native dma-buf (4 KiB) + P2PDMA (64 KiB) BAR1 Page-Table Exporter -> PASS\n\n");
+    }
+
+    // 11. Pre-GSP Level-0 PLM Probe vs. Falcon HS Escalation & Mixed-Gen Pre-GSP/GSP-RM P2P (#132)
+    {
+        struct pci_dev locked_ada = {0x10DE, 0x2684, 0, 1, 0, 0, 0, 0x88000000U, 0x11111111U, GU_SS0_LOCKED_DEFAULT, 0x9U, 0x0U, 0, 0, 0};
+        uint32_t boot42_ada = (NV_PMC_BOOT42_ARCH_ADA << 24);
+        // Without Falcon HS elevation, post-FWSEC Level-0 probe returns NV_ERR_NOT_SUPPORTED (PlmLocked)
+        assert(nv_ada_probe_and_unlock_speed_select(&locked_ada, boot42_ada, NV_FALSE) == NV_ERR_NOT_SUPPORTED);
+        assert(locked_ada.ss0_reg == GU_SS0_LOCKED_DEFAULT);
+        // With SEC2 Falcon HS elevation enabled, unlock succeeds cleanly
+        assert(nv_ada_probe_and_unlock_speed_select(&locked_ada, boot42_ada, NV_TRUE) == NV_OK);
+        assert(locked_ada.ss0_reg == GU_SS0_FULL_RATE_UNLOCK);
+        // Reject bad PRI fault reads (0xbadfxxxx)
+        assert(nv_ada_probe_and_unlock_speed_select(&locked_ada, 0xBADF5040U, NV_TRUE) == NV_ERR_INVALID_ARGUMENT);
+
+        // Mixed-Gen Pre-GSP Volta (0x14) <-> GSP-RM Blackwell (0x1B) P2P caps (#132)
+        NvU32 h_ap = 0U, h_caps = 0U;
+        assert(nv_p2p_evaluate_hetero_pair(&gpu0, NV_PMC_BOOT42_ARCH_VOLTA, &gpu1_24g, NV_PMC_BOOT42_ARCH_BKWL2, &h_ap, &h_caps) == NV_OK);
+        assert(h_ap == GMMU_APERTURE_SYS_NONCOH);
+        assert(h_caps == (NV_P2P_CAP_READ | NV_P2P_CAP_WRITE | NV_P2P_CAP_PCI | NV_P2P_CAP_BAR1));
+        printf("[11] Level-0 PlmLocked vs. Falcon HS Escalation & Mixed GV100/GB20x P2P (#132) -> PASS\n");
+    }
 
     return 0;
 }

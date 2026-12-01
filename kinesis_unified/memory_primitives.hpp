@@ -38,6 +38,7 @@
 #endif
 #include <windows.h>
 #else
+#include <cstdio>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -72,12 +73,72 @@ enum class MemorySpace : uint8_t {
     return (reinterpret_cast<uintptr_t>(ptr) & (alignment - 1)) == 0;
 }
 
+enum class DmaCoherencyDomain : uint8_t {
+    CoherentX86          = 0,
+    NonCoherentPcieArm64 = 1,
+    Bar1P2pAperture      = 2
+};
+
+struct NumaTopologyInfo {
+    uint32_t node_count{1};
+    uint32_t current_node{0};
+    bool     os_queried{false};
+};
+
 // ============================================================================
 // 1. Upgraded VirtualMemory with Prefaulting & Physical Page Locking
 // ============================================================================
 
 class VirtualMemory {
 public:
+    [[nodiscard]] static NumaTopologyInfo query_numa_topology() noexcept {
+        NumaTopologyInfo info{};
+#if defined(_WIN32) || defined(_WIN64)
+        ULONG highest = 0;
+        if (GetNumaHighestNodeNumber(&highest)) {
+            info.node_count = static_cast<uint32_t>(highest) + 1U;
+            info.os_queried = true;
+#if defined(_WIN32_WINNT) && (_WIN32_WINNT >= 0x0601)
+            PROCESSOR_NUMBER proc_num{};
+            USHORT node_num = 0;
+            GetCurrentProcessorNumberEx(&proc_num);
+            if (GetNumaProcessorNodeEx(&proc_num, &node_num) &&
+                static_cast<uint32_t>(node_num) < info.node_count) {
+                info.current_node = static_cast<uint32_t>(node_num);
+            }
+#else
+            UCHAR node_num = 0;
+            if (GetNumaProcessorNode(static_cast<UCHAR>(GetCurrentProcessorNumber()), &node_num) &&
+                static_cast<uint32_t>(node_num) < info.node_count) {
+                info.current_node = static_cast<uint32_t>(node_num);
+            }
+#endif
+        }
+#else
+        uint32_t found_nodes = 0;
+        for (uint32_t n = 0; n < 64U; ++n) {
+            char path[64];
+            std::snprintf(path, sizeof(path), "/sys/devices/system/node/node%u/cpulist", n);
+            if (access(path, F_OK) == 0) {
+                found_nodes = n + 1U;
+            } else if (n > 0U) {
+                break;
+            }
+        }
+        if (found_nodes >= 1U) {
+            info.node_count = found_nodes;
+            info.os_queried = true;
+        }
+#endif
+        if (info.node_count == 0U) {
+            info.node_count = 1U;
+        }
+        if (info.current_node >= info.node_count) {
+            info.current_node = 0U;
+        }
+        return info;
+    }
+
     [[nodiscard]] static size_t page_size() noexcept {
 #if defined(_WIN32) || defined(_WIN64)
         SYSTEM_INFO si;
@@ -643,5 +704,138 @@ private:
 
 static_assert(sizeof(TensorView<float>) == UHA_TENSOR_VIEW_DESC_BYTES,
               "TensorView must be exactly 128 bytes (2 x 64B CPU cache lines / 1 x 128B GPU sector)");
+
+// ============================================================================
+// 6. Generation-Tagged Pinned DMA & P2PDMA Export Registry
+//    Replaces raw linked-list bookkeeping with fixed-slot epoch-checked handles
+//    (defends against nvdriver #25/#63 47-bit DMA mask & #118/#126/#142 UAF)
+// ============================================================================
+
+struct alignas(64) DmaTransferDescriptor {
+    uint64_t bus_phys_addr{0};
+    uint64_t size_bytes{0};
+    uint64_t generation{0};
+    uint32_t slot_index{0};
+    uint32_t numa_node{0};
+    uint32_t dma_mask_bits{47};
+    uint8_t  coherency_domain{0};
+    uint8_t  sync_state{0}; // 0 = idle/CPU, 1 = synced_for_device, 2 = synced_for_cpu
+    uint8_t  reserved[22]{};
+};
+
+static_assert(sizeof(DmaTransferDescriptor) == 64,
+              "DmaTransferDescriptor must fit cleanly in one 64-byte cache line");
+
+class PinnedDmaExportRegistry {
+public:
+    static constexpr size_t   kMaxSlots        = 32;
+    static constexpr uint64_t kP2pPageAlign64K = 65536ULL;
+
+    [[nodiscard]] bool export_region(
+        uint64_t bus_addr,
+        uint64_t size_bytes,
+        uint32_t dma_mask_bits,
+        DmaCoherencyDomain domain,
+        uint32_t numa_node,
+        DmaTransferDescriptor& out_desc
+    ) noexcept {
+        if (bus_addr == 0ULL || size_bytes == 0ULL) return false;
+        if ((bus_addr & (kP2pPageAlign64K - 1ULL)) != 0ULL ||
+            (size_bytes & (kP2pPageAlign64K - 1ULL)) != 0ULL) {
+            return false;
+        }
+        if (dma_mask_bits < 32U || dma_mask_bits > 64U) return false;
+        if (size_bytes - 1ULL > (std::numeric_limits<uint64_t>::max() - bus_addr)) return false;
+
+        const uint64_t last_byte = bus_addr + (size_bytes - 1ULL);
+        const uint64_t mask_limit = (dma_mask_bits == 64U)
+            ? std::numeric_limits<uint64_t>::max()
+            : ((1ULL << dma_mask_bits) - 1ULL);
+        if (last_byte > mask_limit) {
+            return false;
+        }
+
+        for (size_t i = 0; i < kMaxSlots; ++i) {
+            if (!slots_[i].active) {
+                next_generation_++;
+                if (next_generation_ == 0ULL) next_generation_ = 1ULL;
+
+                slots_[i].active = true;
+                slots_[i].generation = next_generation_;
+                slots_[i].bus_phys_addr = bus_addr;
+                slots_[i].size_bytes = size_bytes;
+                slots_[i].numa_node = numa_node;
+                slots_[i].dma_mask_bits = dma_mask_bits;
+                slots_[i].coherency_domain = static_cast<uint8_t>(domain);
+                slots_[i].sync_state = 0U;
+
+                out_desc = DmaTransferDescriptor{};
+                out_desc.bus_phys_addr = bus_addr;
+                out_desc.size_bytes = size_bytes;
+                out_desc.generation = slots_[i].generation;
+                out_desc.slot_index = static_cast<uint32_t>(i);
+                out_desc.numa_node = numa_node;
+                out_desc.dma_mask_bits = dma_mask_bits;
+                out_desc.coherency_domain = static_cast<uint8_t>(domain);
+                out_desc.sync_state = 0U;
+                active_count_++;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool sync_for_device(DmaTransferDescriptor& desc) noexcept {
+        Slot* s = validate_handle(desc);
+        if (!s) return false;
+        s->sync_state = 1U;
+        desc.sync_state = 1U;
+        return true;
+    }
+
+    [[nodiscard]] bool sync_for_cpu(DmaTransferDescriptor& desc) noexcept {
+        Slot* s = validate_handle(desc);
+        if (!s) return false;
+        s->sync_state = 2U;
+        desc.sync_state = 2U;
+        return true;
+    }
+
+    [[nodiscard]] bool release(const DmaTransferDescriptor& desc) noexcept {
+        Slot* s = validate_handle(desc);
+        if (!s) return false;
+        s->active = false;
+        s->bus_phys_addr = 0ULL;
+        s->size_bytes = 0ULL;
+        s->sync_state = 0U;
+        if (active_count_ > 0U) active_count_--;
+        return true;
+    }
+
+    [[nodiscard]] size_t active_exports() const noexcept { return active_count_; }
+
+private:
+    struct Slot {
+        bool     active{false};
+        uint64_t bus_phys_addr{0};
+        uint64_t size_bytes{0};
+        uint64_t generation{0};
+        uint32_t numa_node{0};
+        uint32_t dma_mask_bits{47};
+        uint8_t  coherency_domain{0};
+        uint8_t  sync_state{0};
+    };
+
+    [[nodiscard]] Slot* validate_handle(const DmaTransferDescriptor& desc) noexcept {
+        if (desc.slot_index >= kMaxSlots || desc.generation == 0ULL) return nullptr;
+        Slot& s = slots_[desc.slot_index];
+        if (!s.active || s.generation != desc.generation) return nullptr;
+        return &s;
+    }
+
+    std::array<Slot, kMaxSlots> slots_{};
+    uint64_t next_generation_{0};
+    size_t   active_count_{0};
+};
 
 } // namespace kinesis::unified

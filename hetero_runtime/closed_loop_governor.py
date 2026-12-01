@@ -17,7 +17,9 @@ Implements:
 
 from dataclasses import dataclass
 import math
+import os
 import subprocess
+import tempfile
 from typing import Dict, List, Optional
 
 
@@ -32,6 +34,10 @@ class HardwareTelemetrySample:
     locked_clock_floor_mhz: float
     board_power_watts: float
     power_cap_watts: float
+    power_telemetry_is_live: bool = True
+    gpu_temp_c: float = float("nan")
+    numerical_or_ce_fault: bool = False
+    pci_bdf: str = ""
 
     @property
     def delta_q(self) -> int:
@@ -141,6 +147,10 @@ class ClosedLoopHardwareGovernor:
         clock_poll_interval_layers: int = 16,
         clock_sag_threshold: float = 0.02,
         gpu_index: int = 0,
+        stock_safe_floor_mhz: Optional[float] = None,
+        thermal_crit_c: float = 88.0,
+        clock_backoff_step_mhz: float = 45.0,
+        pci_bdf: str = "",
     ) -> None:
         arch_upper = arch.upper()
         self.detected_gpu_name: Optional[str] = None
@@ -171,6 +181,15 @@ class ClosedLoopHardwareGovernor:
         self.vram_watermark = vram_watermark
         self.clock_poll_interval_layers = clock_poll_interval_layers
         self.clock_sag_threshold = clock_sag_threshold
+        self.stock_safe_floor_mhz = (
+            float(stock_safe_floor_mhz)
+            if stock_safe_floor_mhz is not None
+            else min(self.locked_clock_floor_mhz, 900.0)
+        )
+        self.thermal_crit_c = float(thermal_crit_c)
+        self.clock_backoff_step_mhz = float(clock_backoff_step_mhz)
+        self.pci_bdf = pci_bdf
+        self.backoff_events = 0
 
     def route_moe_and_regulate_sieve(
         self,
@@ -191,7 +210,7 @@ class ClosedLoopHardwareGovernor:
             # Host AMX ring has backlog (Delta_Q > 1): retain on GPU Stream 0 to prevent 215.9% p99 stall
             execution_target = "GPU_STREAM_0_BACKPRESSURE_FALLBACK"
 
-        # 2. Active Clock-Floor & Power-Brake Governor (polls every 16 layers)
+        # 2. Active Clock-Floor & Power-Brake Governor (polls every 16 layers, or immediately on fault)
         # docs/12 4.31: Python's max(0.0, float("nan")) returns 0.0 (because nan > 0.0 is False), which used to turn
         # a NaN clock reading into sag_frac = 0.0 <= 0.01 and trigger RELAX_SIEVE_-2%_RESTORE_DENSITY. Guard finite
         # telemetry explicitly so non-finite readings hold tau_sieve, matching C nvrm_poll_and_adjust_sieve.
@@ -214,7 +233,39 @@ class ClosedLoopHardwareGovernor:
             sag_frac = max(0.0, (floor_mhz - sample.effective_sm_clock_mhz) / floor_mhz)
         else:
             sag_frac = 0.0
-        if (
+
+        thermal_trip = math.isfinite(sample.gpu_temp_c) and sample.gpu_temp_c >= self.thermal_crit_c
+        if sample.numerical_or_ce_fault or thermal_trip:
+            self.locked_clock_floor_mhz = max(
+                self.stock_safe_floor_mhz,
+                self.locked_clock_floor_mhz - self.clock_backoff_step_mhz,
+            )
+            self.tau_sieve = min(self.tau_max, self.tau_sieve * 1.08)
+            self.backoff_events += 1
+            governor_action = "BACKOFF_CLOCK_AND_RAISE_SIEVE"
+            return {
+                "layer_idx": sample.layer_idx,
+                "delta_q": sample.delta_q,
+                "clock_sag_pct": sag_frac * 100.0,
+                "execution_target": execution_target,
+                "governor_action": governor_action,
+                "tau_sieve": self.tau_sieve,
+                "locked_clock_floor_mhz": self.locked_clock_floor_mhz,
+            }
+
+        if not sample.power_telemetry_is_live:
+            # Guard against synthetic PMGR wattage when sensor probe fails (Issue #136)
+            if (
+                self.clock_poll_interval_layers > 0
+                and sample.layer_idx % self.clock_poll_interval_layers == 0
+                and math.isfinite(sag_frac)
+                and sag_frac > 0.05
+            ):
+                self.tau_sieve = min(self.tau_max, self.tau_sieve * 1.05)
+                governor_action = "RAISE_SIEVE_+5%_SHED_POWER"
+            else:
+                governor_action = "HOLD_SYNTHETIC_POWER"
+        elif (
             self.clock_poll_interval_layers > 0
             and sample.layer_idx % self.clock_poll_interval_layers == 0
             and telemetry_finite
@@ -243,7 +294,97 @@ class ClosedLoopHardwareGovernor:
             "execution_target": execution_target,
             "governor_action": governor_action,
             "tau_sieve": self.tau_sieve,
+            "locked_clock_floor_mhz": self.locked_clock_floor_mhz,
         }
+
+
+class PerBdfGovernorRegistry:
+    """
+    Maintains independent ClosedLoopHardwareGovernor instances keyed by PCI BDF string
+    (e.g. '0000:81:00.0', '0000:82:00.0') for heterogeneous multi-GPU nodes (#130).
+    """
+
+    def __init__(self) -> None:
+        self.governors: Dict[str, ClosedLoopHardwareGovernor] = {}
+
+    def register(self, pci_bdf: str, governor: ClosedLoopHardwareGovernor) -> None:
+        governor.pci_bdf = pci_bdf
+        self.governors[pci_bdf] = governor
+
+    def regulate(
+        self,
+        pci_bdf: str,
+        sample: HardwareTelemetrySample,
+        is_prefill_or_short_decode: bool = False,
+    ) -> Dict[str, object]:
+        if pci_bdf not in self.governors:
+            self.governors[pci_bdf] = ClosedLoopHardwareGovernor(arch="GENERIC", pci_bdf=pci_bdf)
+        return self.governors[pci_bdf].route_moe_and_regulate_sieve(
+            sample, is_prefill_or_short_decode=is_prefill_or_short_decode
+        )
+
+
+def poll_linux_hwmon_telemetry(
+    hwmon_dir: str,
+    layer_idx: int = 0,
+    gpu_ready_seq: int = 0,
+    cpu_done_seq: int = 0,
+    vram_used_gb: float = 0.0,
+    vram_capacity_gb: float = 24.0,
+    locked_clock_floor_mhz: float = 0.0,
+    pci_bdf: str = "",
+) -> Optional[HardwareTelemetrySample]:
+    """
+    Reads native Linux /sys/class/hwmon/hwmonX/ channels exposed by nvidia_rs.ko:
+      - temp1_input (millidegrees C), temp1_crit
+      - power1_average (microwatts), power1_cap (microwatts)
+      - gpc_clock_mhz
+    When power1_average is absent or returns <= 0 (-ENODATA in hwmon_adapter.c when
+    PMGR sensor probe fails), sets power_telemetry_is_live=False (Issue #136).
+    """
+    if not os.path.isdir(hwmon_dir):
+        return None
+
+    def _read_int(fname: str) -> Optional[int]:
+        p = os.path.join(hwmon_dir, fname)
+        if not os.path.isfile(p):
+            return None
+        try:
+            with open(p, "r", encoding="utf-8") as fh:
+                return int(fh.read().strip())
+        except (OSError, ValueError):
+            return None
+
+    temp_mc = _read_int("temp1_input")
+    power_uw = _read_int("power1_average")
+    power_cap_uw = _read_int("power1_cap")
+    gpc_mhz = _read_int("gpc_clock_mhz")
+
+    gpu_temp_c = (float(temp_mc) / 1000.0) if temp_mc is not None else float("nan")
+    sm_clock = float(gpc_mhz) if gpc_mhz is not None else float("nan")
+    cap_watts = (float(power_cap_uw) / 1_000_000.0) if (power_cap_uw is not None and power_cap_uw > 0) else 300.0
+    if power_uw is not None and power_uw > 0:
+        board_watts = float(power_uw) / 1_000_000.0
+        power_live = True
+    else:
+        board_watts = float("nan")
+        power_live = False
+
+    return HardwareTelemetrySample(
+        layer_idx=layer_idx,
+        gpu_ready_seq=gpu_ready_seq,
+        cpu_done_seq=cpu_done_seq,
+        vram_used_gb=vram_used_gb,
+        vram_capacity_gb=vram_capacity_gb,
+        effective_sm_clock_mhz=sm_clock,
+        locked_clock_floor_mhz=locked_clock_floor_mhz,
+        board_power_watts=board_watts,
+        power_cap_watts=cap_watts,
+        power_telemetry_is_live=power_live,
+        gpu_temp_c=gpu_temp_c,
+        numerical_or_ce_fault=False,
+        pci_bdf=pci_bdf,
+    )
 
 
 def poll_live_gpu_telemetry(
@@ -363,8 +504,48 @@ def main() -> None:
     assert math.isfinite(gov_auto.locked_clock_floor_mhz) and gov_auto.locked_clock_floor_mhz > 0.0
     assert _infer_arch_and_floor("NVIDIA GeForce RTX 4060 Laptop GPU", 3105.0) == ("AD107", 1800.0)
     assert _infer_arch_and_floor("NVIDIA RTX 4090", 2520.0) == ("AD102", 2520.0)
+
+    # Per-BDF governor registry, synthetic-power guard (#136), and fault backoff (#76/#130)
+    reg = PerBdfGovernorRegistry()
+    reg.register("0000:81:00.0", ClosedLoopHardwareGovernor(arch="GENERIC", stock_safe_floor_mhz=900.0))
+    reg.register("0000:82:00.0", ClosedLoopHardwareGovernor(arch="GENERIC", stock_safe_floor_mhz=900.0))
+    reg.governors["0000:81:00.0"].locked_clock_floor_mhz = 1107.0
+    reg.governors["0000:82:00.0"].locked_clock_floor_mhz = 1107.0
+
+    res_syn = reg.regulate(
+        "0000:81:00.0",
+        HardwareTelemetrySample(16, 1, 1, 12.0, 32.0, 1107.0, 0.0, 45.0, 300.0, power_telemetry_is_live=False),
+    )
+    assert res_syn["governor_action"] == "HOLD_SYNTHETIC_POWER"
+
+    res_fault = reg.regulate(
+        "0000:81:00.0",
+        HardwareTelemetrySample(17, 1, 1, 12.0, 32.0, 1107.0, 0.0, 250.0, 300.0, numerical_or_ce_fault=True),
+    )
+    assert res_fault["governor_action"] == "BACKOFF_CLOCK_AND_RAISE_SIEVE"
+    assert reg.governors["0000:81:00.0"].locked_clock_floor_mhz == 1062.0
+    assert reg.governors["0000:82:00.0"].locked_clock_floor_mhz == 1107.0
+
+    # Linux /sys/class/hwmon polling test (both live power and missing power -ENODATA)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        with open(os.path.join(tmpdir, "temp1_input"), "w", encoding="utf-8") as f:
+            f.write("64000\n")
+        with open(os.path.join(tmpdir, "power1_average"), "w", encoding="utf-8") as f:
+            f.write("215000000\n")
+        with open(os.path.join(tmpdir, "power1_cap"), "w", encoding="utf-8") as f:
+            f.write("300000000\n")
+        with open(os.path.join(tmpdir, "gpc_clock_mhz"), "w", encoding="utf-8") as f:
+            f.write("1290\n")
+        hw_live = poll_linux_hwmon_telemetry(tmpdir, layer_idx=16, pci_bdf="0000:81:00.0")
+        assert hw_live is not None and hw_live.power_telemetry_is_live is True
+        assert abs(hw_live.gpu_temp_c - 64.0) < 1e-6 and abs(hw_live.board_power_watts - 215.0) < 1e-6
+
+        os.remove(os.path.join(tmpdir, "power1_average"))
+        hw_nolive = poll_linux_hwmon_telemetry(tmpdir, layer_idx=32, pci_bdf="0000:81:00.0")
+        assert hw_nolive is not None and hw_nolive.power_telemetry_is_live is False
+
     print(f"[+] AUTO governor profile: arch={gov_auto.arch}, floor={gov_auto.locked_clock_floor_mhz:.0f} MHz, gpu={gov_auto.detected_gpu_name}")
-    print("[+] PASS: Closed-loop Chorus AMX offload routing and NVRM clock-sag governor verified.")
+    print("[+] PASS: Closed-loop Chorus AMX offload routing, per-BDF backoff, hwmon reader, and NVRM clock-sag governor verified.")
 
 
 if __name__ == "__main__":
