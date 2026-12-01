@@ -707,41 +707,109 @@ def fused_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     return FusedSwiGLUFunction.apply(gate, up)
 
 
+_HADAMARD_128_CACHE: dict = {}
+
+
+def _get_hadamard_128(device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """Cached normalized symmetric 128x128 Sylvester Hadamard matrix (H @ H.T = I)."""
+    key = (device.type, device.index, dtype)
+    h = _HADAMARD_128_CACHE.get(key)
+    if h is not None:
+        return h
+    mat = torch.tensor([[1.0]], device=device, dtype=torch.float32)
+    for _ in range(7):
+        mat = torch.cat([torch.cat([mat, mat], dim=1), torch.cat([mat, -mat], dim=1)], dim=0)
+    mat = (mat * (1.0 / math.sqrt(128.0))).to(dtype)
+    _HADAMARD_128_CACHE[key] = mat
+    return mat
+
+
+def _apply_hadamard_128(t: torch.Tensor, h128: torch.Tensor) -> torch.Tensor:
+    return (t.reshape(*t.shape[:-1], -1, 128).to(h128.dtype) @ h128).reshape(t.shape)
+
+
 class BitResidualLinear(torch.nn.Module):
     """
-    Sub-2.5-bpw hybrid adapter layer: freezes MSE-optimal 2.125-bpw W2 ternary base weights
-    directly in packed int32 words (zero BF16 base weight allocation in VRAM) and initializes
-    a compact trainable BF16 residual (lora_B @ lora_A) via randomized SVD of E = W - W_2bit.
-    Preserves pretrained perplexity from step 0 at roughly half the base weight footprint of 4-bit NF4.
+    Hybrid sub-2.5/3.5-bpw adapter layer: applies orthogonal Pillar-2 Hadamard H_128 rotation,
+    freezes MSE-optimal 2.125-bpw W2 (or 3.25-bpw W2+W1 dual-plane) base weights directly in packed
+    int32 words with zero BF16 base weight allocation in VRAM, and initializes a compact trainable
+    BF16 residual (lora_B @ lora_A) via randomized SVD of E = W_rot - W_quant.
     """
 
-    def __init__(self, in_features: int, out_features: int, rank: int = 32, device=None) -> None:
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        rank: int = 32,
+        device=None,
+        use_hadamard: bool = True,
+        dual_plane: bool = False,
+        bias: bool = False,
+    ) -> None:
         super().__init__()
         assert in_features % 128 == 0
         self.in_features = in_features
         self.out_features = out_features
         self.rank = rank
+        self.use_hadamard = bool(use_hadamard)
+        self.dual_plane = bool(dual_plane)
         self.register_buffer("packed_w2", torch.zeros((out_features, in_features // 16), dtype=torch.int32, device=device))
         self.register_buffer("scales_w2", torch.zeros((out_features, in_features // 128), dtype=torch.bfloat16, device=device))
+        if self.dual_plane:
+            self.register_buffer("packed_w1", torch.zeros((out_features, in_features // 32), dtype=torch.int32, device=device))
+            self.register_buffer("scales_w1", torch.zeros((out_features, in_features // 128), dtype=torch.bfloat16, device=device))
+        else:
+            self.register_buffer("packed_w1", None)
+            self.register_buffer("scales_w1", None)
+        if bias:
+            self.bias = torch.nn.Parameter(torch.zeros((out_features,), dtype=torch.bfloat16, device=device))
+        else:
+            self.register_parameter("bias", None)
         self.lora_A = torch.nn.Parameter(torch.zeros((rank, in_features), dtype=torch.bfloat16, device=device))
         self.lora_B = torch.nn.Parameter(torch.zeros((out_features, rank), dtype=torch.bfloat16, device=device))
 
     @classmethod
-    def from_linear(cls, linear: torch.nn.Linear, rank: int = 32, svd_iters: int = 2) -> "BitResidualLinear":
+    def from_linear(
+        cls,
+        linear: torch.nn.Linear,
+        rank: int = 32,
+        svd_iters: int = 2,
+        use_hadamard: bool = True,
+        dual_plane: bool = False,
+    ) -> "BitResidualLinear":
         try:
-            from spinquant_packer import quantize_w2_mse_optimal
+            from spinquant_packer import quantize_w2_mse_optimal, quantize_w2_plus_w1_mse
         except ImportError:
             import pathlib, sys
             hp = str(pathlib.Path(__file__).resolve().parents[1] / "fused_w1_hadacore")
             if hp not in sys.path:
                 sys.path.insert(0, hp)
-            from spinquant_packer import quantize_w2_mse_optimal
+            from spinquant_packer import quantize_w2_mse_optimal, quantize_w2_plus_w1_mse
         w = linear.weight.detach()
-        mod = cls(linear.in_features, linear.out_features, rank=rank, device=w.device)
-        pw2, sc2, w_hat = quantize_w2_mse_optimal(w, iters=3)
-        mod.packed_w2.copy_(pw2)
-        mod.scales_w2.copy_(sc2)
-        err = (w.to(torch.float32) - w_hat.to(torch.float32))
+        has_bias = linear.bias is not None
+        mod = cls(
+            linear.in_features, linear.out_features, rank=rank, device=w.device,
+            use_hadamard=use_hadamard, dual_plane=dual_plane, bias=has_bias,
+        )
+        if mod.use_hadamard:
+            h128 = _get_hadamard_128(w.device, torch.float32)
+            w_work = _apply_hadamard_128(w.to(torch.float32), h128).to(torch.bfloat16)
+        else:
+            w_work = w.to(torch.bfloat16)
+        if mod.dual_plane:
+            pw2, sc2, pw1, sc1, w_hat = quantize_w2_plus_w1_mse(w_work, iters=3)
+            mod.packed_w2.copy_(pw2)
+            mod.scales_w2.copy_(sc2)
+            mod.packed_w1.copy_(pw1)
+            mod.scales_w1.copy_(sc1)
+        else:
+            pw2, sc2, w_hat = quantize_w2_mse_optimal(w_work, iters=3)
+            mod.packed_w2.copy_(pw2)
+            mod.scales_w2.copy_(sc2)
+        if has_bias:
+            with torch.no_grad():
+                mod.bias.copy_(linear.bias.detach().to(torch.bfloat16))
+        err = w_work.to(torch.float32) - w_hat.to(torch.float32)
         if rank > 0:
             q_r = min(rank, min(err.shape))
             u, s, v = torch.svd_lowrank(err, q=q_r, niter=svd_iters)
@@ -751,7 +819,7 @@ class BitResidualLinear(torch.nn.Module):
         return mod
 
     def effective_bits_per_weight(self) -> float:
-        base_bits = 2.125
+        base_bits = 3.25 if self.dual_plane else 2.125
         lora_bits = ((self.out_features * self.rank + self.rank * self.in_features) * 16.0) / float(
             self.in_features * self.out_features
         )
@@ -760,9 +828,22 @@ class BitResidualLinear(torch.nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_shape = x.shape
         x_2d = x.reshape(-1, orig_shape[-1]).to(torch.bfloat16)
-        y_base = _PackedW2BaseFunction.apply(x_2d, self.packed_w2, self.scales_w2)
-        y_res = (x_2d @ self.lora_A.T) @ self.lora_B.T
-        return (y_base + y_res).reshape(*orig_shape[:-1], self.out_features)
+        if self.use_hadamard:
+            h128 = _get_hadamard_128(x_2d.device, torch.bfloat16)
+            x_work = _apply_hadamard_128(x_2d, h128)
+        else:
+            x_work = x_2d
+        if self.dual_plane:
+            y_base = _PackedW2W1BaseFunction.apply(
+                x_work, self.packed_w2, self.scales_w2, self.packed_w1, self.scales_w1
+            )
+        else:
+            y_base = _PackedW2BaseFunction.apply(x_work, self.packed_w2, self.scales_w2)
+        y_res = (x_work @ self.lora_A.T) @ self.lora_B.T
+        y_tot = y_base + y_res
+        if self.bias is not None:
+            y_tot = y_tot + self.bias
+        return y_tot.reshape(*orig_shape[:-1], self.out_features)
 
 
 class _PackedW2BaseFunction(torch.autograd.Function):
@@ -795,6 +876,37 @@ class _PackedW2BaseFunction(torch.autograd.Function):
         sp = _PackedW2BaseFunction._import_sp()
         dx = sp.fused_w2_ternary_bwd_dx(grad_out.to(torch.bfloat16), packed_w2, scales_w2)
         return dx.to(grad_out.dtype), None, None
+
+
+class _PackedW2W1BaseFunction(torch.autograd.Function):
+    """Autograd wrapper around dual-plane packed (W2 + W1) GEMM so dX propagates with zero BF16 base weights."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x_2d: torch.Tensor,
+        packed_w2: torch.Tensor,
+        scales_w2: torch.Tensor,
+        packed_w1: torch.Tensor,
+        scales_w1: torch.Tensor,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(packed_w2, scales_w2, packed_w1, scales_w1)
+        sp = _PackedW2BaseFunction._import_sp()
+        return sp.fused_w2_ternary_gemm(x_2d, packed_w2, scales_w2) + sp.fused_w1_g128_gemm(
+            x_2d, packed_w1, scales_w1
+        )
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None, None
+        packed_w2, scales_w2, packed_w1, scales_w1 = ctx.saved_tensors
+        sp = _PackedW2BaseFunction._import_sp()
+        dy = grad_out.to(torch.bfloat16)
+        dx = sp.fused_w2_ternary_bwd_dx(dy, packed_w2, scales_w2) + sp.fused_w1_g128_bwd_dx(
+            dy, packed_w1, scales_w1
+        )
+        return dx.to(grad_out.dtype), None, None, None, None
 
 
 def main() -> None:
@@ -1057,22 +1169,32 @@ def main() -> None:
     (torch.nn.functional.silu(xg_rf) * ug_rf).sum().backward()
     assert float((xg_sw.grad - xg_rf.grad).abs().max()) < 1e-5 and float((ug_sw.grad - ug_rf.grad).abs().max()) < 1e-5
 
-    src_lin = torch.nn.Linear(1024, 1024, bias=False)
-    br = BitResidualLinear.from_linear(src_lin, rank=8)
+    src_lin = torch.nn.Linear(1024, 1024, bias=True)
+    br = BitResidualLinear.from_linear(src_lin, rank=8, use_hadamard=True, dual_plane=False)
+    br_dp = BitResidualLinear.from_linear(src_lin, rank=8, use_hadamard=True, dual_plane=True)
     x_br = torch.randn((8, 1024), dtype=torch.bfloat16, requires_grad=True)
     y_br_tr = br(x_br)
     y_br_tr.float().sum().backward()
-    assert x_br.grad is not None and br.lora_A.grad is not None and br.lora_B.grad is not None
+    assert x_br.grad is not None and br.lora_A.grad is not None and br.lora_B.grad is not None and br.bias.grad is not None
+    x_dp = x_br.detach().clone().requires_grad_(True)
+    y_dp_tr = br_dp(x_dp)
+    y_dp_tr.float().sum().backward()
+    assert x_dp.grad is not None and br_dp.lora_A.grad is not None and br_dp.lora_B.grad is not None and br_dp.bias.grad is not None
     with torch.no_grad():
-        y_src = (x_br.float() @ src_lin.weight.float().T)
+        y_src = (x_br.float() @ src_lin.weight.float().T) + src_lin.bias.float()
         y_br0 = y_br_tr.float()
+        y_dp0 = y_dp_tr.float()
         from spinquant_packer import unpack_w2_ternary_lop3_reference
-        y_w20 = (x_br.float() @ unpack_w2_ternary_lop3_reference(br.packed_w2, br.scales_w2).float().T)
+        h128_cpu = _get_hadamard_128(torch.device("cpu"), torch.float32)
+        w2_unrot = _apply_hadamard_128(unpack_w2_ternary_lop3_reference(br.packed_w2, br.scales_w2).float(), h128_cpu)
+        y_w20 = (x_br.float() @ w2_unrot.T) + br.bias.float()
     err_br = float((y_br0 - y_src).norm())
+    err_dp = float((y_dp0 - y_src).norm())
     err_w2 = float((y_w20 - y_src).norm())
-    assert err_br < err_w2 and br.effective_bits_per_weight() < 2.5, (err_br, err_w2, br.effective_bits_per_weight())
-    print(f"[12-13] Fused SwiGLU & BitResidualLinear ({br.effective_bits_per_weight():.3f} bpw): "
-          f"err={err_br:.3f} < W2-only {err_w2:.3f} (dx+lora grads ok) | PASS")
+    assert err_dp < err_br < err_w2, (err_dp, err_br, err_w2)
+    assert br.effective_bits_per_weight() < 2.5 and br_dp.effective_bits_per_weight() <= 3.55
+    print(f"[12-13] Fused SwiGLU & BitResidual+H128 ({br.effective_bits_per_weight():.3f} / "
+          f"{br_dp.effective_bits_per_weight():.3f} bpw): err_dp={err_dp:.3f} < err_w2r={err_br:.3f} < W2={err_w2:.3f} | PASS")
     print("[+] PASS: In-SRAM BLOCK_K=128 Fused STE QAT forward, backward, and Clipped STE verified.")
 
 

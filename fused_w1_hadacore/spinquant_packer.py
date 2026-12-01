@@ -371,6 +371,34 @@ def quantize_w2_mse_optimal(
     return packed_w2, scales_bf16, w_hat_bf16
 
 
+def quantize_w2_plus_w1_mse(
+    weight: torch.Tensor,
+    iters: int = 3,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Fits an alternating MSE-optimal dual-plane representation:
+      W ~ W2 (2.125 bpw ternary) + W1 (1.125 bpw g128 binary residual) = 3.25 bpw total.
+    Returns (packed_w2, scales_w2, packed_w1_i32, scales_w1, w_hat_bf16).
+    """
+    w_f32 = weight.to(torch.float32)
+    N, K = w_f32.shape
+    assert K % 128 == 0, "K dimension must be a multiple of 128"
+
+    _, _, wh2 = quantize_w2_mse_optimal(w_f32.to(torch.bfloat16), iters=iters)
+    res1 = (w_f32 - wh2.to(torch.float32)).view(N, K // 128, 128)
+    s1 = round_f64_to_bf16_rne(res1.abs().mean(dim=-1).to(torch.float64))
+    wh1 = torch.where(res1 >= 0.0, s1.to(torch.float32).unsqueeze(-1), -s1.to(torch.float32).unsqueeze(-1)).view(N, K)
+
+    # One alternating refinement pass updates W2 on (W - W1) then re-fits W1 on (W - W2)
+    pw2, sc2, wh2 = quantize_w2_mse_optimal((w_f32 - wh1).to(torch.bfloat16), iters=max(1, iters - 1))
+    res2 = (w_f32 - wh2.to(torch.float32)).to(torch.bfloat16)
+    pw1, sc1 = quantize_and_pack_w1_g128_interleaved(res2)
+    r_g = res2.to(torch.float32).view(N, K // 128, 128)
+    wh1 = torch.where(r_g >= 0.0, sc1.to(torch.float32).unsqueeze(-1), -sc1.to(torch.float32).unsqueeze(-1)).view(N, K)
+    w_hat_bf16 = (wh2.to(torch.float32) + wh1).to(torch.bfloat16)
+    return pw2, sc2, pw1.view(torch.int32), sc1, w_hat_bf16
+
+
 if HAS_TRITON:
     @triton.jit
     def fused_w1_g128_gemm_kernel(
@@ -485,60 +513,63 @@ if HAS_TRITON:
             tl.store(dx_ptrs, acc.to(tl.bfloat16), mask=(offs_m[:, None] < M) & (k_offs[None, :] < K))
 
     @triton.jit
-    def fused_w1_g128_decode_splitk_kernel(
-        x_ptr, pw_ptr, sc_ptr, y_part_ptr,
+    def fused_w1_g128_bwd_dx_kernel(
+        dy_ptr, pw_ptr, sc_ptr, dx_ptr,
         M, N, K,
-        stride_xm, stride_xk,
+        stride_dym, stride_dyn,
         stride_wn, stride_wk,
         stride_sn, stride_sk,
-        stride_pk, stride_pm, stride_pn,
-        SPLIT_K: tl.constexpr,
+        stride_dxm, stride_dxk,
+        BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
     ):
-        """Low-register Split-K decode kernel: streams 32 weights per inner word without 128-wide reg bloat."""
-        pid_n = tl.program_id(0)
-        pid_sk = tl.program_id(1)
-        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        """Zero-materialization backward dX = dY @ W_1 directly from 1.125-bpw packed int32 words."""
+        pid_m = tl.program_id(0)
+        pid_g = tl.program_id(1)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = tl.arange(0, BLOCK_N)
         offs_32 = tl.arange(0, 32)
         bit_pos_32 = ((offs_32 >> 1) & 15) + ((offs_32 & 1) * 16)
 
-        num_groups = K // 128
-        g_per_split = tl.cdiv(num_groups, SPLIT_K)
-        g_start = pid_sk * g_per_split
-        g_end = tl.minimum(g_start + g_per_split, num_groups)
-
-        for m in range(0, M):
-            acc_n = tl.zeros((BLOCK_N,), dtype=tl.float32)
-            for g in range(g_start, g_end):
-                s_tile = tl.load(sc_ptr + offs_n * stride_sn + g * stride_sk, mask=(offs_n < N), other=0.0).to(tl.float32)
-                dot_grp = tl.zeros((BLOCK_N,), dtype=tl.float32)
-                for w_idx in tl.static_range(4):
-                    x_w = tl.load(x_ptr + m * stride_xm + (g * 128 + w_idx * 32 + offs_32) * stride_xk).to(tl.float32)
-                    p_word = tl.load(pw_ptr + offs_n * stride_wn + (g * 4 + w_idx) * stride_wk, mask=(offs_n < N), other=0)
-                    sgn = (((p_word[:, None] >> bit_pos_32[None, :]) & 1) * 2 - 1).to(tl.float32)
-                    dot_grp += tl.sum(sgn * x_w[None, :], axis=1)
-                acc_n += dot_grp * s_tile
-
-            yp_ptrs = y_part_ptr + pid_sk * stride_pk + m * stride_pm + offs_n * stride_pn
-            tl.store(yp_ptrs, acc_n, mask=(offs_n < N))
+        for w_idx in tl.static_range(4):
+            acc = tl.zeros((BLOCK_M, 32), dtype=tl.float32)
+            for n_blk in range(0, tl.cdiv(N, BLOCK_N)):
+                n_offs = n_blk * BLOCK_N + offs_n
+                n_mask = n_offs < N
+                dy_tile = tl.load(
+                    dy_ptr + offs_m[:, None] * stride_dym + n_offs[None, :] * stride_dyn,
+                    mask=(offs_m[:, None] < M) & n_mask[None, :],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                s_tile = tl.load(sc_ptr + n_offs * stride_sn + pid_g * stride_sk, mask=n_mask, other=0.0).to(tl.float32)
+                p_word = tl.load(pw_ptr + n_offs * stride_wn + (pid_g * 4 + w_idx) * stride_wk, mask=n_mask, other=0)
+                sgn = (((p_word[:, None] >> bit_pos_32[None, :]) & 1) * 2 - 1).to(tl.float32)
+                w_bf16 = (sgn * s_tile[:, None]).to(tl.bfloat16)
+                acc = tl.dot(dy_tile, w_bf16, acc=acc, out_dtype=tl.float32)
+            k_offs = pid_g * 128 + w_idx * 32 + offs_32
+            dx_ptrs = dx_ptr + offs_m[:, None] * stride_dxm + k_offs[None, :] * stride_dxk
+            tl.store(dx_ptrs, acc.to(tl.bfloat16), mask=(offs_m[:, None] < M) & (k_offs[None, :] < K))
 
     @triton.jit
-    def fused_w2_ternary_decode_splitk_kernel(
-        x_ptr, pw_ptr, sc_ptr, y_part_ptr,
+    def fused_w1_g128_decode_splitk_kernel(
+        x_ptr, pw_ptr, sc_ptr, y_ptr, y_part_ptr,
         M, N, K,
         stride_xm, stride_xk,
         stride_wn, stride_wk,
         stride_sn, stride_sk,
+        stride_ym, stride_yn,
         stride_pk, stride_pm, stride_pn,
         SPLIT_K: tl.constexpr,
         BLOCK_N: tl.constexpr,
+        GROUPS_PER_ITER: tl.constexpr,
     ):
-        """Low-register Split-K W2 decode kernel: streams 16 ternary weights per inner word."""
+        """K-coalesced register-lean W1 decode kernel (supports single-pass SPLIT_K=1 and Split-K)."""
         pid_n = tl.program_id(0)
         pid_sk = tl.program_id(1)
         offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        offs_16 = tl.arange(0, 16)
-        bit_pos_16 = ((offs_16 >> 1) * 2) + ((offs_16 & 1) * 16)
+        n_mask = offs_n < N
+        offs_w = tl.arange(0, GROUPS_PER_ITER * 4)
+        offs_g = tl.arange(0, GROUPS_PER_ITER)
 
         num_groups = K // 128
         g_per_split = tl.cdiv(num_groups, SPLIT_K)
@@ -547,18 +578,99 @@ if HAS_TRITON:
 
         for m in range(0, M):
             acc_n = tl.zeros((BLOCK_N,), dtype=tl.float32)
-            for g in range(g_start, g_end):
-                s_tile = tl.load(sc_ptr + offs_n * stride_sn + g * stride_sk, mask=(offs_n < N), other=0.0).to(tl.float32)
-                dot_grp = tl.zeros((BLOCK_N,), dtype=tl.float32)
-                for w_idx in tl.static_range(8):
-                    x_w = tl.load(x_ptr + m * stride_xm + (g * 128 + w_idx * 16 + offs_16) * stride_xk).to(tl.float32)
-                    p_word = tl.load(pw_ptr + offs_n * stride_wn + (g * 8 + w_idx) * stride_wk, mask=(offs_n < N), other=0)
-                    trit = ((p_word[:, None] >> bit_pos_16[None, :]) & 3).to(tl.float32) - 1.0
-                    dot_grp += tl.sum(trit * x_w[None, :], axis=1)
-                acc_n += dot_grp * s_tile
+            for g0 in range(g_start, g_end, GROUPS_PER_ITER):
+                g_mask = (g0 + offs_g) < g_end
+                w_mask = (g0 * 4 + offs_w) < (g_end * 4)
+                pw = tl.load(
+                    pw_ptr + offs_n[:, None] * stride_wn + (g0 * 4 + offs_w[None, :]) * stride_wk,
+                    mask=n_mask[:, None] & w_mask[None, :],
+                    other=0,
+                )
+                sc = tl.load(
+                    sc_ptr + offs_n[:, None] * stride_sn + (g0 + offs_g[None, :]) * stride_sk,
+                    mask=n_mask[:, None] & g_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                word_dots = tl.zeros((BLOCK_N, GROUPS_PER_ITER * 4), dtype=tl.float32)
+                base_k = g0 * 128 + offs_w * 32
+                for b in tl.static_range(32):
+                    shift = ((b >> 1) & 15) + ((b & 1) * 16)
+                    xv = tl.load(
+                        x_ptr + m * stride_xm + (base_k + b) * stride_xk,
+                        mask=w_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                    sgn = (((pw >> shift) & 1) * 2 - 1).to(tl.float32)
+                    word_dots += sgn * xv[None, :]
+                grp_dots = tl.sum(tl.reshape(word_dots, (BLOCK_N, GROUPS_PER_ITER, 4)), axis=2)
+                acc_n += tl.sum(grp_dots * sc, axis=1)
 
-            yp_ptrs = y_part_ptr + pid_sk * stride_pk + m * stride_pm + offs_n * stride_pn
-            tl.store(yp_ptrs, acc_n, mask=(offs_n < N))
+            if SPLIT_K == 1:
+                tl.store(y_ptr + m * stride_ym + offs_n * stride_yn, acc_n.to(tl.bfloat16), mask=n_mask)
+            else:
+                yp_ptrs = y_part_ptr + pid_sk * stride_pk + m * stride_pm + offs_n * stride_pn
+                tl.store(yp_ptrs, acc_n, mask=n_mask)
+
+    @triton.jit
+    def fused_w2_ternary_decode_splitk_kernel(
+        x_ptr, pw_ptr, sc_ptr, y_ptr, y_part_ptr,
+        M, N, K,
+        stride_xm, stride_xk,
+        stride_wn, stride_wk,
+        stride_sn, stride_sk,
+        stride_ym, stride_yn,
+        stride_pk, stride_pm, stride_pn,
+        SPLIT_K: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        GROUPS_PER_ITER: tl.constexpr,
+    ):
+        """K-coalesced register-lean W2 ternary decode kernel (supports single-pass SPLIT_K=1 and Split-K)."""
+        pid_n = tl.program_id(0)
+        pid_sk = tl.program_id(1)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_mask = offs_n < N
+        offs_w = tl.arange(0, GROUPS_PER_ITER * 8)
+        offs_g = tl.arange(0, GROUPS_PER_ITER)
+
+        num_groups = K // 128
+        g_per_split = tl.cdiv(num_groups, SPLIT_K)
+        g_start = pid_sk * g_per_split
+        g_end = tl.minimum(g_start + g_per_split, num_groups)
+
+        for m in range(0, M):
+            acc_n = tl.zeros((BLOCK_N,), dtype=tl.float32)
+            for g0 in range(g_start, g_end, GROUPS_PER_ITER):
+                g_mask = (g0 + offs_g) < g_end
+                w_mask = (g0 * 8 + offs_w) < (g_end * 8)
+                pw = tl.load(
+                    pw_ptr + offs_n[:, None] * stride_wn + (g0 * 8 + offs_w[None, :]) * stride_wk,
+                    mask=n_mask[:, None] & w_mask[None, :],
+                    other=0,
+                )
+                sc = tl.load(
+                    sc_ptr + offs_n[:, None] * stride_sn + (g0 + offs_g[None, :]) * stride_sk,
+                    mask=n_mask[:, None] & g_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                word_dots = tl.zeros((BLOCK_N, GROUPS_PER_ITER * 8), dtype=tl.float32)
+                base_k = g0 * 128 + offs_w * 16
+                for b in tl.static_range(16):
+                    shift = ((b >> 1) * 2) + ((b & 1) * 16)
+                    xv = tl.load(
+                        x_ptr + m * stride_xm + (base_k + b) * stride_xk,
+                        mask=w_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                    trit = ((pw >> shift) & 3).to(tl.float32) - 1.0
+                    word_dots += trit * xv[None, :]
+                grp_dots = tl.sum(tl.reshape(word_dots, (BLOCK_N, GROUPS_PER_ITER, 8)), axis=2)
+                acc_n += tl.sum(grp_dots * sc, axis=1)
+
+            if SPLIT_K == 1:
+                tl.store(y_ptr + m * stride_ym + offs_n * stride_yn, acc_n.to(tl.bfloat16), mask=n_mask)
+            else:
+                yp_ptrs = y_part_ptr + pid_sk * stride_pk + m * stride_pm + offs_n * stride_pn
+                tl.store(yp_ptrs, acc_n, mask=n_mask)
 
 
 def _select_packed_gemm_launch(device: torch.device, M: int, is_w2: bool = False) -> Tuple[int, int, int]:
@@ -595,18 +707,33 @@ def fused_w1_g128_gemm(
         sc = scales_bf16.to(torch.bfloat16)
         if M <= 8:
             num_groups = K // 128
-            split_k = min(num_groups, 8 if K >= 1024 else 4)
-            bn_dec = 32 if N >= 512 else 16
+            bn_dec = 32 if N >= 2048 else 16
+            split_k = 1 if triton.cdiv(N, bn_dec) >= 128 else min(max(1, num_groups // 4), 4)
+            y = torch.empty((M, N), device=x_bf16.device, dtype=torch.bfloat16)
+            if split_k == 1:
+                grid_sk = (triton.cdiv(N, bn_dec), 1)
+                fused_w1_g128_decode_splitk_kernel[grid_sk](
+                    x_bf16, pw_i32, sc, y, y,
+                    M, N, K,
+                    x_bf16.stride(0), x_bf16.stride(1),
+                    pw_i32.stride(0), pw_i32.stride(1),
+                    sc.stride(0), sc.stride(1),
+                    y.stride(0), y.stride(1),
+                    1, y.stride(0), y.stride(1),
+                    SPLIT_K=1, BLOCK_N=bn_dec, GROUPS_PER_ITER=4, num_warps=4,
+                )
+                return y
             y_part = torch.empty((split_k, M, N), device=x_bf16.device, dtype=torch.float32)
             grid_sk = (triton.cdiv(N, bn_dec), split_k)
             fused_w1_g128_decode_splitk_kernel[grid_sk](
-                x_bf16, pw_i32, sc, y_part,
+                x_bf16, pw_i32, sc, y, y_part,
                 M, N, K,
                 x_bf16.stride(0), x_bf16.stride(1),
                 pw_i32.stride(0), pw_i32.stride(1),
                 sc.stride(0), sc.stride(1),
+                y.stride(0), y.stride(1),
                 y_part.stride(0), y_part.stride(1), y_part.stride(2),
-                SPLIT_K=split_k, BLOCK_N=bn_dec,
+                SPLIT_K=split_k, BLOCK_N=bn_dec, GROUPS_PER_ITER=4, num_warps=4,
             )
             return y_part.sum(dim=0).to(torch.bfloat16)
         y = torch.empty((M, N), device=x_bf16.device, dtype=torch.bfloat16)
@@ -645,18 +772,33 @@ def fused_w2_ternary_gemm(
         sc = scales_bf16.to(torch.bfloat16)
         if M <= 8:
             num_groups = K // 128
-            split_k = min(num_groups, 8 if K >= 1024 else 4)
-            bn_dec = 32 if N >= 512 else 16
+            bn_dec = 16 if N >= 4096 else (32 if N >= 1024 else 8)
+            split_k = 1 if triton.cdiv(N, bn_dec) >= 128 else min(max(1, num_groups // 4), 4)
+            y = torch.empty((M, N), device=x_bf16.device, dtype=torch.bfloat16)
+            if split_k == 1:
+                grid_sk = (triton.cdiv(N, bn_dec), 1)
+                fused_w2_ternary_decode_splitk_kernel[grid_sk](
+                    x_bf16, pw_i32, sc, y, y,
+                    M, N, K,
+                    x_bf16.stride(0), x_bf16.stride(1),
+                    pw_i32.stride(0), pw_i32.stride(1),
+                    sc.stride(0), sc.stride(1),
+                    y.stride(0), y.stride(1),
+                    1, y.stride(0), y.stride(1),
+                    SPLIT_K=1, BLOCK_N=bn_dec, GROUPS_PER_ITER=2, num_warps=4,
+                )
+                return y
             y_part = torch.empty((split_k, M, N), device=x_bf16.device, dtype=torch.float32)
             grid_sk = (triton.cdiv(N, bn_dec), split_k)
             fused_w2_ternary_decode_splitk_kernel[grid_sk](
-                x_bf16, pw_i32, sc, y_part,
+                x_bf16, pw_i32, sc, y, y_part,
                 M, N, K,
                 x_bf16.stride(0), x_bf16.stride(1),
                 pw_i32.stride(0), pw_i32.stride(1),
                 sc.stride(0), sc.stride(1),
+                y.stride(0), y.stride(1),
                 y_part.stride(0), y_part.stride(1), y_part.stride(2),
-                SPLIT_K=split_k, BLOCK_N=bn_dec,
+                SPLIT_K=split_k, BLOCK_N=bn_dec, GROUPS_PER_ITER=2, num_warps=4,
             )
             return y_part.sum(dim=0).to(torch.bfloat16)
         y = torch.empty((M, N), device=x_bf16.device, dtype=torch.bfloat16)
@@ -708,6 +850,41 @@ def fused_w2_ternary_bwd_dx(
         )
         return dx
     w_bf16 = unpack_w2_ternary_lop3_reference(packed_w2, scales_bf16)
+    if dy_bf16.is_cuda and w_bf16.is_cuda and dy_bf16.dtype == torch.bfloat16:
+        return torch.matmul(dy_bf16, w_bf16)
+    return (dy_bf16.to(torch.float32) @ w_bf16.to(torch.float32)).to(torch.bfloat16)
+
+
+def fused_w1_g128_bwd_dx(
+    dy_bf16: torch.Tensor,
+    packed_w1: torch.Tensor,
+    scales_bf16: torch.Tensor,
+) -> torch.Tensor:
+    """
+    Zero-materialization backward activation gradient dX = dY @ W_1 directly from 1.125-bpw packed words.
+    """
+    assert dy_bf16.ndim == 2 and packed_w1.ndim == 2
+    M, N = dy_bf16.shape
+    Nw, k_words = packed_w1.shape
+    K = k_words * 32
+    assert N == Nw and K % 128 == 0
+    if HAS_TRITON and dy_bf16.is_cuda and packed_w1.is_cuda:
+        pw_i32 = packed_w1.view(torch.int32)
+        sc = scales_bf16.to(torch.bfloat16)
+        dx = torch.empty((M, K), device=dy_bf16.device, dtype=torch.bfloat16)
+        bm = 16 if M <= 16 else (32 if M <= 32 else 64)
+        grid = (triton.cdiv(M, bm), K // 128)
+        fused_w1_g128_bwd_dx_kernel[grid](
+            dy_bf16, pw_i32, sc, dx,
+            M, N, K,
+            dy_bf16.stride(0), dy_bf16.stride(1),
+            pw_i32.stride(0), pw_i32.stride(1),
+            sc.stride(0), sc.stride(1),
+            dx.stride(0), dx.stride(1),
+            BLOCK_M=bm, BLOCK_N=64,
+        )
+        return dx
+    w_bf16 = unpack_w1_g128_lop3_reference(packed_w1, scales_bf16)
     if dy_bf16.is_cuda and w_bf16.is_cuda and dy_bf16.dtype == torch.bfloat16:
         return torch.matmul(dy_bf16, w_bf16)
     return (dy_bf16.to(torch.float32) @ w_bf16.to(torch.float32)).to(torch.bfloat16)
@@ -806,15 +983,17 @@ def main() -> None:
     assert codes == [2, 0, 1], codes
     print(f"[8] W2 packer non-finite weights (+Inf, -Inf, NaN) -> codes {codes} (want [2, 0, 1]) -> PASS")
 
-    # [9] Fused W1 / W2 packed inference GEMM parity (M=17 prefill, M=1 Split-K decode, MSE-optimal W2)
+    # [9] Fused W1 / W2 packed inference GEMM parity (SPLIT_K=1, SPLIT_K>1, prefill, bwd_dx, MSE W2 & W2+W1)
     xg_inf = torch.randn((17, 256), dtype=torch.bfloat16)
     wg_inf = torch.randn((128, 256), dtype=torch.float32)
     pw1_g, sc1_g = quantize_and_pack_w1_g128_interleaved(wg_inf)
     pw2_g, sc2_g = quantize_and_pack_w2_ternary_interleaved(wg_inf)
     pw2_opt, sc2_opt, wh2_opt = quantize_w2_mse_optimal(wg_inf, iters=3)
+    _, _, _, _, wh21_opt = quantize_w2_plus_w1_mse(wg_inf, iters=3)
     mse_base = float((wg_inf - unpack_w2_ternary_lop3_reference(pw2_g, sc2_g).float()).pow(2).mean())
     mse_opt = float((wg_inf - wh2_opt.float()).pow(2).mean())
-    assert mse_opt <= mse_base + 1e-8, (mse_opt, mse_base)
+    mse_dual = float((wg_inf - wh21_opt.float()).pow(2).mean())
+    assert mse_opt <= mse_base + 1e-8 and mse_dual < mse_opt, (mse_dual, mse_opt, mse_base)
     for m_chk in (1, 17):
         xm = xg_inf[:m_chk]
         y1_fus = fused_w1_g128_gemm(xm, pw1_g, sc1_g)
@@ -824,12 +1003,28 @@ def main() -> None:
         e1_g = float((y1_fus.float() - y1_ref.float()).norm() / (y1_ref.float().norm() + 1e-8))
         e2_g = float((y2_fus.float() - y2_ref.float()).norm() / (y2_ref.float().norm() + 1e-8))
         assert e1_g < 1.5e-2 and e2_g < 1.5e-2, (m_chk, e1_g, e2_g)
+    # Also verify Split-K > 1 decode path (K=1024, N=512) and backward dX for both W1 and W2
+    x_sk = torch.randn((1, 1024), dtype=torch.bfloat16)
+    w_sk = torch.randn((512, 1024), dtype=torch.bfloat16)
+    pw1_sk, sc1_sk = quantize_and_pack_w1_g128_interleaved(w_sk)
+    pw2_sk, sc2_sk = quantize_and_pack_w2_ternary_interleaved(w_sk)
+    y1_sk = fused_w1_g128_gemm(x_sk, pw1_sk, sc1_sk)
+    y1_sk_ref = (x_sk.float() @ unpack_w1_g128_lop3_reference(pw1_sk, sc1_sk).float().T).to(torch.bfloat16)
+    y2_sk = fused_w2_ternary_gemm(x_sk, pw2_sk, sc2_sk)
+    y2_sk_ref = (x_sk.float() @ unpack_w2_ternary_lop3_reference(pw2_sk, sc2_sk).float().T).to(torch.bfloat16)
+    e1_sk = float((y1_sk.float() - y1_sk_ref.float()).norm() / (y1_sk_ref.float().norm() + 1e-8))
+    e2_sk = float((y2_sk.float() - y2_sk_ref.float()).norm() / (y2_sk_ref.float().norm() + 1e-8))
+    assert e1_sk < 1.5e-2 and e2_sk < 1.5e-2, (e1_sk, e2_sk)
     dy_b = torch.randn((17, 128), dtype=torch.bfloat16)
+    dx1_fus = fused_w1_g128_bwd_dx(dy_b, pw1_g, sc1_g)
+    dx1_ref = (dy_b.float() @ unpack_w1_g128_lop3_reference(pw1_g, sc1_g).float()).to(torch.bfloat16)
+    e1_dx = float((dx1_fus.float() - dx1_ref.float()).norm() / (dx1_ref.float().norm() + 1e-8))
     dx2_fus = fused_w2_ternary_bwd_dx(dy_b, pw2_g, sc2_g)
     dx2_ref = (dy_b.float() @ unpack_w2_ternary_lop3_reference(pw2_g, sc2_g).float()).to(torch.bfloat16)
     e2_dx = float((dx2_fus.float() - dx2_ref.float()).norm() / (dx2_ref.float().norm() + 1e-8))
-    assert e2_dx < 1.5e-2, e2_dx
-    print(f"[9] Fused W1/W2 Split-K & prefill GEMM + MSE-W2 ({mse_opt:.5f}<={mse_base:.5f}): W1_rel={e1_g:.3e}, W2_rel={e2_g:.3e}, bwd_dx={e2_dx:.3e} -> PASS")
+    assert e1_dx < 1.5e-2 and e2_dx < 1.5e-2, (e1_dx, e2_dx)
+    print(f"[9] Fused W1/W2 K-coalesced decode & prefill + MSE W2+W1 ({mse_dual:.5f}<{mse_opt:.5f}<={mse_base:.5f}): "
+          f"W1_rel={e1_sk:.3e}, W2_rel={e2_sk:.3e}, bwd_dx=({e1_dx:.3e},{e2_dx:.3e}) -> PASS")
 
 
 if __name__ == "__main__":

@@ -427,8 +427,11 @@ class LayerWise8BitGaLoreEngine:
             if offload_mode == "resident":
                 self._resident_gpu = True
             elif offload_mode == "auto" and torch.cuda.is_available():
-                free_b, _ = torch.cuda.mem_get_info(cuda_params[0].device)
-                self._resident_gpu = (state_est_bytes <= 256 * 1024 * 1024) and (state_est_bytes * 4 < free_b)
+                dev0 = cuda_params[0].device
+                free_b, _ = torch.cuda.mem_get_info(dev0)
+                cached_free_b = max(0, torch.cuda.memory_reserved(dev0) - torch.cuda.memory_allocated(dev0))
+                avail_b = free_b + cached_free_b
+                self._resident_gpu = (state_est_bytes <= 256 * 1024 * 1024) and (state_est_bytes * 4 < avail_b)
             if not self._resident_gpu and torch.cuda.is_available():
                 self._dma_stream = torch.cuda.Stream(device=cuda_params[0].device)
 
